@@ -175,10 +175,25 @@ class HotkeyBinding:
     def from_storage(cls, data):
         # Rebuild from `to_storage()` output, tolerating a missing or malformed
         # mapping by falling back to the default binding.
+        #
+        # An EMPTY key is not malformed: `to_storage()` writes
+        # `{"modifiers": 0, "key": ""}` when the user CLEARS the shortcut, and that
+        # must round-trip. Treating it as junk revived the default F10 on the next
+        # launch, so a shortcut the user had switched off came back by itself.
+        # Only a MISSING key (an older file, or one that never stored a shortcut)
+        # falls back to the default.
         # 从 `to_storage()` 的输出重建；映射缺失或畸形时回退到默认绑定。
+        #
+        # "空"按键不是畸形：用户"清空"快捷键时 `to_storage()` 会写
+        # `{"modifiers": 0, "key": ""}`，它必须能往返。把它当噪音处理会让默认的 F10 在
+        # 下次启动时复活，于是用户关掉的快捷键自己回来了。只有"缺失"的 key（旧文件，或
+        # 从未存过快捷键）才回退到默认。
         if not isinstance(data, dict):
             return cls()
-        key = canonical_key(data.get("key"))
+        raw_key = data.get("key")
+        if raw_key is not None and not str(raw_key).strip():
+            return cls(modifiers=0, key=UNSET_KEY)
+        key = canonical_key(raw_key)
         if key is None:
             return cls()
         try:

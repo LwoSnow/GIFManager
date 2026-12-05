@@ -36,6 +36,25 @@ BUILTIN_NAMES = {
     ROLE_DEFAULT: ("默认", TYPE_IMAGE),
 }
 
+# Every name the builtin groups have been seeded with, across releases. A builtin
+# whose stored name is one of these has NOT been renamed by its user, so the UI may
+# show the translated name for it. Anything else is a deliberate choice and must be
+# shown verbatim — the rewrite translated every builtin unconditionally, which made a
+# renamed group look renamed back, and made renaming impossible to begin with.
+# 内置分组在各版本中曾被播种过的所有名称。存名仍是其中之一的，说明用户"没有"改过它，
+# 界面可以为它显示翻译名。任何别的名字都是用户的有意选择，必须原样显示——重写版无条件
+# 翻译每个内置组，使被改过名的分组看起来被改了回来，也让重命名从一开始就不可能。
+BUILTIN_DEFAULT_NAMES = {
+    ROLE_ALL: frozenset({"全部", "All"}),
+    ROLE_DEFAULT: frozenset({"默认", "默认表情", "Default Expression"}),
+}
+
+
+def builtin_name_is_default(name, role):
+    # True when a builtin group still carries a name the schema itself seeded /
+    # 内置分组仍带着 schema 自己播种的名称时为 True
+    return str(name or "").strip() in BUILTIN_DEFAULT_NAMES.get(role, frozenset())
+
 GROUPS_DDL = """
     CREATE TABLE IF NOT EXISTS groups (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -208,19 +227,60 @@ def initialize(conn):
     return steps
 
 
+def _free_name(directory, name):
+    # `(absolute path, basename)` not yet present in `directory`.
+    #
+    # The previous collision policy was `if dst exists: continue`, which left the
+    # file in the duplicate group's folder and then deleted that group's rows:
+    # the row survived with a filename that no longer existed anywhere. A
+    # collision now gets a suffixed name and the row is repointed at it.
+    # `directory` 中尚不存在的（绝对路径, 文件名）。
+    #
+    # 旧的重名策略是"目标已存在就跳过"，于是文件留在重复分组的目录里、随后该分组的行被
+    # 删除：行留下了，而它指向的文件名在任何地方都不再存在。现在重名会取一个带后缀的
+    # 新名字，并把行改指向它。
+    candidate = os.path.join(directory, name)
+    if not os.path.exists(candidate):
+        return candidate, name
+    base, ext = os.path.splitext(name)
+    index = 1
+    while True:
+        final_name = f"{base}_{index}{ext}"
+        candidate = os.path.join(directory, final_name)
+        if not os.path.exists(candidate):
+            return candidate, final_name
+        index += 1
+
+
 def cleanup_duplicate_builtins(conn, emojis_dir, move_file, invalidate_cache=None):
     # Repair databases that ended up with more than one row per builtin role
     # (possible before roles existed). Rows are merged into the lowest id, their
     # files are moved into the surviving group's folder and their `group_id` is
     # rewritten; the duplicate rows are then deleted.
     #
-    # `move_file(src, dst)` performs the actual file move, so this module stays
-    # free of the filesystem policy (retries, copy fallback).
+    # `move_file(src, dst)` moves ONE file, so this module stays free of the
+    # filesystem policy (retries, copy fallback). It used to receive
+    # `file_ops.rename_dir`, whose first line returns True for anything that is
+    # not a directory: every file was silently left in place, the rows were
+    # repointed anyway, and an entire builtin group's pictures became
+    # unreachable the first time the store was opened.
+    #
+    # A duplicate group is only removed once all of its rows have been merged.
+    # When a file cannot be moved (held open, permissions), the rows that still
+    # reference it stay in the duplicate group, which therefore stays alive - an
+    # unrepaired legacy database is better than rows pointing at files that are
+    # not there.
     # 修复每个内置角色存在多行（角色出现之前可能发生）的数据库。各行合并到 id
     # 最小的那行，文件移动到存活分组的目录，`group_id` 改写；随后删除重复行。
     #
-    # `move_file(src, dst)` 负责真正的文件移动，使本模块不涉及文件系统策略
-    # （重试、复制兜底）。
+    # `move_file(src, dst)` 移动"单个"文件，使本模块不涉及文件系统策略（重试、复制
+    # 兜底）。它过去接收 `file_ops.rename_dir`，而后者对任何不是目录的输入第一行就
+    # 返回 True：每个文件都被静默留在原地，行却照样被改写，于是存储第一次被打开时
+    # 一整个内置分组的图片就变得不可访问。
+    #
+    # 只有在所有行都合并完成后才删除重复分组。某个文件无法移动时（被占用、权限），
+    # 仍引用它的行留在重复分组中，该分组因此继续存在——一个未修复的遗留库，好过指向
+    # 不存在文件的行。
     removed = 0
     for role in (ROLE_ALL, ROLE_DEFAULT):
         rows = [dict(r) for r in conn.execute(
@@ -233,22 +293,46 @@ def cleanup_duplicate_builtins(conn, emojis_dir, move_file, invalidate_cache=Non
         keep_dir = os.path.join(emojis_dir, keep["name"])
         for dup in rows[1:]:
             dup_dir = os.path.join(emojis_dir, dup["name"])
+            failed = []
             if os.path.isdir(dup_dir) and dup_dir != keep_dir:
                 os.makedirs(keep_dir, exist_ok=True)
-                for name in os.listdir(dup_dir):
+                for name in sorted(os.listdir(dup_dir)):
                     src = os.path.join(dup_dir, name)
-                    dst = os.path.join(keep_dir, name)
-                    if os.path.exists(dst):
+                    if not os.path.isfile(src):
                         continue
+                    dst, final_name = _free_name(keep_dir, name)
                     try:
-                        move_file(src, dst)
+                        if not move_file(src, dst):
+                            raise OSError("the move reported failure")
                     except OSError as exc:
                         log.warning(
                             "cleanup_duplicate_builtins: cannot move %s -> %s (%s)",
                             src, dst, exc)
-            conn.execute(
-                "UPDATE emojis SET group_id=? WHERE group_id=?",
-                (keep["id"], dup["id"]))
+                        failed.append(name)
+                        continue
+                    if final_name != name:
+                        conn.execute(
+                            "UPDATE emojis SET filename=? WHERE group_id=?"
+                            " AND filename=?", (final_name, dup["id"], name))
+            if failed:
+                placeholders = ",".join("?" for _ in failed)
+                conn.execute(
+                    f"UPDATE emojis SET group_id=? WHERE group_id=?"
+                    f" AND filename NOT IN ({placeholders})",
+                    (keep["id"], dup["id"], *failed))
+            else:
+                conn.execute(
+                    "UPDATE emojis SET group_id=? WHERE group_id=?",
+                    (keep["id"], dup["id"]))
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM emojis WHERE group_id=?",
+                (dup["id"],)).fetchone()[0]
+            if remaining:
+                log.warning(
+                    "cleanup_duplicate_builtins: keeping %r - %s row(s) still"
+                    " reference files that could not be moved",
+                    dup["name"], remaining)
+                continue
             conn.execute("DELETE FROM groups WHERE id=?", (dup["id"],))
             removed += 1
         conn.commit()
@@ -258,6 +342,7 @@ def cleanup_duplicate_builtins(conn, emojis_dir, move_file, invalidate_cache=Non
 
 
 __all__ = [
+    "BUILTIN_DEFAULT_NAMES",
     "BUILTIN_NAMES",
     "EMOJIS_DDL",
     "GROUPS_DDL",
@@ -266,6 +351,7 @@ __all__ = [
     "ROLE_DEFAULT",
     "TYPE_IMAGE",
     "TYPE_TEXT",
+    "builtin_name_is_default",
     "cleanup_duplicate_builtins",
     "connect",
     "ensure_builtin",

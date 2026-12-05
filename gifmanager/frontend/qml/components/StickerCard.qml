@@ -3,20 +3,29 @@
 // The card is one component serving three visual modes the original had:
 // an image card (square thumbnail + name strip), a text card (variable width,
 // content-fitted height, masonry columns), and multi-select mode (a check badge
-// instead of sending). The hover zoom is the original's "zoom in place": an
-// enlarged copy shown OVER the thumbnail, not a popup beside the card.
+// instead of sending). The hover zoom is the original's "zoom in place": the
+// thumbnail itself is scaled, and its clip is lifted while hovering so the whole
+// enlarged picture shows at its own ratio instead of being cropped to the square.
 //
 // 单张贴纸卡片，按原项目 `EmojiItem` 的规格绘制。
 //
 // 本组件以一个组件承担原项目的三种视觉模式：图片卡（方形缩略图 + 名称条）、文字卡（可变
 // 宽度、内容适配高度、瀑布流列）、多选模式（勾选角标而非发送）。悬停放大是原版的"原位
-// 放大"：在缩略图"上方"显示放大的副本，而不是卡片旁的弹窗。
+// 放大"：缩放缩略图本身，并在悬停时取消裁剪，使完整放大图按自身比例显示，而不是被裁回方形。
 
 import QtQuick
 import QtQuick.Controls
 
 Item {
     id: card
+    objectName: "stickerCard"
+    // Raise the hovered card above its neighbours: the zoomed thumbnail spills
+    // outside the card bounds on purpose (see `body.clip`), and without the
+    // raise the overflow would be painted UNDER the next delegate in creation
+    // order, so half the enlarged sticker would vanish.
+    // 悬停中的卡片抬到邻居之上：放大后的缩略图会有意溢出卡片边界（见 `body.clip`），
+    // 不抬高的话溢出部分会按创建顺序画在下一个委托"下面"，放大的贴纸就会消失一半。
+    z: hoveredNow && !editMode ? 60 : 0
 
     // The card's inputs. Deliberately PLAIN properties with defaults, NOT
     // `required` — a GridView delegate that names a component resolves that
@@ -94,6 +103,12 @@ Item {
     signal dragStarted(int stickerId, real sceneX, real sceneY, string previewUrl)
     signal dragMoved(int stickerId, real sceneX, real sceneY)
     signal dragEnded(int stickerId, real sceneX, real sceneY)
+    // The gesture died without a release: the delegate was destroyed by a model reload,
+    // or the grab was cancelled. The page must reset its drag state or the floating
+    // preview and the drop marker stay frozen on screen for ever.
+    // 手势在没有释放的情况下死掉：委托因模型重载被销毁，或抓取被取消。页面必须重置拖拽状态，否则
+    // 浮动预览与放置指示会永久冻结在屏幕上。
+    signal dragAborted(int stickerId)
     // Ctrl+drag starts a NATIVE file drag, so the sticker can be dropped into a chat
     // window or the desktop - the original project's `QDrag` with a file URL.
     // Ctrl+拖动启动"原生文件拖拽"，使贴纸能拖进聊天窗口或桌面——原项目的带文件 URL 的
@@ -138,6 +153,12 @@ Item {
     // 本卡片是否在播放动画而非显示静态图。由 `registerAnimation` 设置，它向动画器询问
     // 该贴纸是否有帧。
     property bool animated: false
+    // Native width / height of the picture, so the floating drag card can take the
+    // sticker's own proportions instead of a square slot with white letterboxing.
+    // 图片的原始宽高比，使拖拽悬浮卡片采用贴纸自身比例，而不是带白边的方形槽位。
+    readonly property real mediaAspect: thumb.implicitWidth > 0
+                                        && thumb.implicitHeight > 0
+        ? thumb.implicitWidth / thumb.implicitHeight : 1.0
 
     // The stickers the PAGE says are on screen, as an id list.
     //
@@ -294,7 +315,15 @@ Item {
             registerAnimation()
     }
 
-    Component.onDestruction: releaseAnimation()
+    Component.onDestruction: {
+        // An in-flight drag must not outlive its delegate: the page would never receive
+        // `dragEnded`, leaving the floating preview and the drop marker on screen.
+        // 进行中的拖拽不得比它的委托活得更久：页面将永远收不到 `dragEnded`，把浮动预览与放置
+        // 指示留在屏幕上。
+        if (hoverArea.dragging)
+            card.dragAborted(card.stickerId)
+        releaseAnimation()
+    }
     Component.onCompleted: if (inViewport) registerAnimation()
 
     // Image mode: square cell. Text mode: the column's width, and the height
@@ -339,7 +368,17 @@ Item {
         // Clips the scaled thumbnail to the card, so the hover zoom enlarges
         // within the card instead of spilling over the neighbours.
         // 把缩放后的缩略图裁剪在卡片内，使悬停放大在卡片内进行而不外溢到邻居。
-        clip: !card.isText
+        //
+        // ...except while hovering. The clip was the reported "hover card renders
+        // the sticker wrong": at 1.2x-2x it cropped the enlarged image to the
+        // original square, so a tall or wide sticker lost its edges instead of
+        // showing the whole picture. Hover removes the clip and the root's `z`
+        // raises the card, so the complete image is visible at its own ratio.
+        // ……悬停时除外。裁剪正是被报告的"悬浮卡片渲染错表情包"：放大到 1.2x-2x 时，
+        // 放大图被裁回原来的方形，高或宽的贴纸因此丢掉边缘，而不是显示完整图像。悬停时
+        // 取消裁剪，并由根元素的 `z` 抬高卡片，完整图像按自身比例显示。
+        clip: !card.isText && !(card.hoveredNow && !card.editMode
+                                && card.app && card.app.hoverPreviewEnabled)
 
         // Text stickers show their content, left-aligned like the original's
         // text label, inside the padded box.
@@ -633,6 +672,18 @@ Item {
             dragging = false
             externalDrag = false
             externalDragArmed = false
+        }
+
+        // A stolen or cancelled grab never delivers `released`. Report the abort so the
+        // page can clear the floating preview and the drop marker.
+        // 被夺走或取消的抓取永远不会投递 `released`。报告这次中止，使页面能清除浮动预览与放置指示。
+        onCanceled: {
+            var wasDragging = dragging
+            dragging = false
+            externalDrag = false
+            externalDragArmed = false
+            if (wasDragging)
+                card.dragAborted(card.stickerId)
         }
 
         // Only the hover flag here. The sweep is driven by the page's overlay from the moment

@@ -182,6 +182,16 @@ def main():
         problems.append(
             f"the shipped version is {__version__!r}, but this release is the 2.x line")
 
+    # The mono family is ONE name, not a CSS fallback list: QML looks up the
+    # whole comma-separated string as a family and silently falls back.
+    # 等宽字族必须是"一个"名字，而不是 CSS 回退列表：QML 会把整条逗号分隔字符串当成
+    # 一个不存在的字族，然后静默回退。
+    mono = dark.monoFontFamily
+    print(f"  mono family   : {mono}")
+    if not mono or "," in mono:
+        problems.append(
+            f"theme.monoFontFamily is not a single family name: {mono!r}")
+
     print()
     if problems:
         print("UI TOKEN CHECK FAILED / UI 令牌检查未通过")

@@ -38,15 +38,15 @@ help:
 	@echo "  make layers     Verify the layering rule"
 	@echo "  make style      Verify line width and bilingual comments"
 	@echo "  make lang       Verify both language files have the same keys"
-	@echo "  make smoke      Run all fifteen smoke checks"
+	@echo "  make smoke      Run every smoke check"
 	@echo "  make probe-services"
 	@echo "                  Check the system tray and global hotkey on a real desktop"
-	@echo "  make run        Launch the Qt Widgets shell from the source tree"
+	@echo "  make run        Launch the QML shell from the source tree"
 	@echo "  make run-qml    Launch the QML shell from the source tree"
 	@echo "  make qml-check  Probe the QML runtime, then smoke-load the interface"
 	@echo "  make native     Build the Rust image pipeline (optional)"
 	@echo "  make bench      Measure the native pipeline against the Qt path"
-	@echo "  make build      Build the retired QtWidgets bundle (GIFManagerNext.spec)"
+	@echo "  make build      Build the shipped QML bundle (alias of build-qml)"
 	@echo "  make build-qml  Build the shipped QML bundle (the one CI packages)"
 	@echo "  make clean      Remove bytecode, build output and dist"
 	@echo ""
@@ -56,8 +56,15 @@ help:
 	@echo "  报告当前走的是较慢路径。"
 
 .PHONY: check
-check: env layers style lang batch test
+check: env layers style lang batch makefile test
 	@echo "all checks passed / 全部检查通过"
+
+# The Makefile itself: GNU make refuses to parse the whole file when one recipe line
+# is space-indented, which takes every target down at once.
+# Makefile 自身：当某条配方行用空格缩进时，GNU make 会拒绝解析整个文件，所有目标一起失效。
+.PHONY: makefile
+makefile:
+	$(PYTHON) tools/check_makefile.py
 
 # The batch files, because cmd.exe reads them in the console's ANSI code page and needs
 # CRLF: a UTF-8 or LF-only .bat is unrunnable while looking correct in an editor.
@@ -94,14 +101,12 @@ style:
 .PHONY: smoke
 smoke:
 	$(PYTHON) tests/smoke_core.py
-	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_qt.py
-	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_launcher.py
 	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_qml_launcher.py
-	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_shell.py
 	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_native.py
 	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_native_contract.py
-	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_settings_cards.py
 	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_qml.py
+	$(QT_OFFSCREEN) $(PYTHON) tests/probe_drag_ghost.py
+	$(QT_OFFSCREEN) $(PYTHON) tests/probe_masonry.py
 	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_navigation.py
 	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_import.py
 	$(QT_OFFSCREEN) $(PYTHON) tests/smoke_import_target.py
@@ -142,7 +147,7 @@ bench:
 
 .PHONY: run
 run:
-	$(PYTHON) apps/gifmanager_qt.py
+	$(PYTHON) -m gifmanager
 
 # Launch the QML interface. Kept separate from `run` so the two front-ends can be
 # compared against the same data directory without editing anything between runs.
@@ -162,15 +167,15 @@ qml-check:
 
 .PHONY: build
 build:
-	$(PYTHON) -m PyInstaller --noconfirm --clean packaging/GIFManagerNext.spec
+	$(PYTHON) -m PyInstaller --noconfirm --clean packaging/GIFManagerQml.spec
 
 # The QML front-end — the interface this project ships, and the one the release workflow packages.
 #
-# `build` above still builds the retired QtWidgets interface with `GIFManagerNext.spec`, which EXCLUDES
+# `build` is an alias of `build-qml`: the QML bundle is the only front-end.
 # Qt Quick; running that one and expecting the QML window is the mistake this target exists to avoid.
 # QML 前端——本项目发布的界面，也是发布 workflow 打包的那个。
 #
-# 上面的 `build` 仍用 `GIFManagerNext.spec` 构建已退役的 QtWidgets 界面，而该 spec "排除"了 Qt Quick；
+# `build` 是 `build-qml` 的别名：QML 包是唯一的前端。
 # 跑那个却期待 QML 窗口，正是本目标要避免的混淆。
 .PHONY: build-qml
 build-qml:

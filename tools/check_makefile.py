@@ -44,20 +44,39 @@ def main():
     if not any("\u4e00" <= ch <= "\u9fff" for ch in text):
         problems.append("no Chinese text at all — the comments lost their half")
 
-    # Recipes must be tab-indented. `make` reports a confusing error for a
-    # space-indented recipe, so it is worth catching here.
-    # 配方必须以制表符缩进。空格缩进的配方会让 `make` 报出令人困惑的错误，因此值得
-    # 在此拦下。
+    # Recipes must be tab-indented. GNU make treats a space-indented line after a
+    # rule as `*** missing separator. Stop.` at PARSE time, so a single such line
+    # disables EVERY target - which is exactly the defect this check missed once:
+    # the count of tab-indented lines was printed but never compared against the
+    # space-indented ones. A space-indented, non-blank, non-comment line that is
+    # not a backslash continuation of a variable is therefore FATAL.
+    # 配方必须以制表符缩进。GNU make 在"解析阶段"就会对规则后空格缩进的行报
+    # `*** missing separator. Stop.`，因此一行这样的内容会让"所有"目标失效——这正是本
+    # 检查曾经漏掉的缺陷：它只统计了制表符行数，却从未与空格缩进行数比较。因此，一个
+    # 空格缩进、非空、非注释、且不是变量反斜杠续行的行是"致命"的。
     recipe_lines = [l for l in lines if l.startswith("\t")]
     if not recipe_lines:
         problems.append("no tab-indented recipe lines found")
 
-    space_recipes = [i for i, l in enumerate(lines, 1)
-                     if l.startswith("    ") and not l.startswith("\t")
-                     and "=" not in l and "@echo" not in l
-                     and l.strip() and not l.strip().startswith("#")]
-    # Only informational: indented continuations of a comment are fine.
-    # 仅作信息提示：注释的缩进续行没有问题。
+    space_recipes = []
+    for number, line in enumerate(lines, 1):
+        if not line.startswith(" ") or line.startswith("\t"):
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        previous = lines[number - 2] if number >= 2 else ""
+        if previous.rstrip().endswith("\\"):
+            # A continuation line of a variable value may be space-indented.
+            # 变量取值的续行可以用空格缩进。
+            continue
+        space_recipes.append((number, line))
+    if space_recipes:
+        problems.append(
+            f"{len(space_recipes)} space-indented line(s): GNU make stops with "
+            f"'missing separator' and no target can run")
+        for number, line in space_recipes[:5]:
+            problems.append(f"    {number}: {line[:90]}")
 
     # `.PHONY: a b c` declares several targets on one line, so the names come from
     # splitting the remainder rather than from the first colon-delimited field.

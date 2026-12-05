@@ -160,7 +160,15 @@ ApplicationWindow {
     }
 
     function openSettings() {
-        settingsWindow.openWindow()
+        // First open loads the window; later opens reuse it. The Loader's
+        // `onLoaded` calls `openWindow`, so this function never has to wait.
+        // 首次打开时加载窗口，之后复用。Loader 的 `onLoaded` 会调用
+        // `openWindow`，因此本函数无需等待。
+        if (settingsLoader.status === Loader.Ready) {
+            settingsLoader.item.openWindow()
+            return
+        }
+        settingsLoader.active = true
     }
 
     // ---- keyboard shortcuts ------------------------------------------------
@@ -932,9 +940,30 @@ ApplicationWindow {
         app: bridge
     }
 
-    SettingsWindow {
-        id: settingsWindow
-        app: bridge
+    // Settings are created on FIRST open. The window used to be instantiated at
+    // startup even though most sessions never open it; it alone builds ~160
+    // QObjects. `Loader` keeps the first open behaviour identical while the
+    // startup path no longer pays for it.
+    // 设置窗口在"首次打开"时才创建。它过去在启动时就被实例化，即使多数会话从不打开，
+    // 单它就会构建约 160 个 QObject。`Loader` 保持首次打开的行为不变，而启动路径不再
+    // 为它付出代价。
+    Loader {
+        id: settingsLoader
+        objectName: "settingsLoader"
+        active: false
+        // `SettingsWindow.app` is a REQUIRED property, so it must be bound in the
+        // component body: assigning it from `onLoaded` is too late (QML reports
+        // "Required property app was not initialized"). `sourceComponent` keeps
+        // the instantiation lazy while still satisfying the requirement.
+        // `SettingsWindow.app` 是"必需"属性，必须在组件体内绑定：在 `onLoaded` 里赋值
+        // 太晚（QML 报 "Required property app was not initialized"）。
+        // `sourceComponent` 既保持惰性实例化，又满足该要求。
+        sourceComponent: Component {
+            SettingsWindow {
+                app: bridge
+            }
+        }
+        onLoaded: item.openWindow()
     }
 
     // ---- tray and global hotkey -------------------------------------------

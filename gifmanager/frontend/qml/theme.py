@@ -681,6 +681,23 @@ class ThemeBridge(QObject):
         families = families_for(self._platform_key)
         return families[0] if families else ""
 
+    @Property(str, notify=changed)
+    def monoFontFamily(self):
+        # QML's `font.family` is ONE family name, not a CSS-style fallback list:
+        # `"Consolas, Menlo, monospace"` is looked up as a single (nonexistent)
+        # family and silently falls back to the UI face, so the log/code blocks
+        # were not monospaced at all. Pick the platform's conventional face here
+        # and let Qt fall back only if that one is missing.
+        # QML 的 `font.family` 是"一个"字族名，不是 CSS 的回退列表：
+        # `"Consolas, Menlo, monospace"` 会被当成一个不存在的字族整体查找，然后静默回退到
+        # 界面字体，日志/代码块因此根本不是等宽的。在此选平台惯用字面，只有它缺失时才让
+        # Qt 回退。
+        if self._platform_key == "win32":
+            return "Consolas"
+        if self._platform_key == "darwin":
+            return "Menlo"
+        return "DejaVu Sans Mono"
+
     # ---- shadcn / SWB design tokens / shadcn 与 SWB 设计令牌 ---------------
     #
     # Two MAP properties rather than 27 explicit ones.

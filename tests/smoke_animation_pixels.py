@@ -145,11 +145,14 @@ def main(argv):
             frame_total = bridge.animator.frameCount(sticker_id)
 
             def show_frame(index):
-                # Force this frame and let the `frameChanged` signal reach QML, then render.
-                # 强制显示该帧，让 `frameChanged` 信号到达 QML，然后渲染。
+                # Force this frame and let the animator announce it to QML, then render.
+                # `frameAdvanced` carries the ids that changed, which is what a card
+                # listens to; `frameChanged` is only the property-notify signal now.
+                # 强制显示该帧，让动画器通知 QML，然后渲染。`frameAdvanced` 携带变化的 id，
+                # 那才是卡片监听的东西；`frameChanged` 现在只是属性通知信号。
                 bridge.animator._indices[sticker_id] = index
                 bridge.animator._started[sticker_id] = time.monotonic()
-                bridge.animator.frameChanged.emit()
+                bridge.animator.frameAdvanced.emit([int(sticker_id)])
                 settle(0.5)
                 return root.grabWindow()
 

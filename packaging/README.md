@@ -53,12 +53,10 @@ formats ship the same binaries.
 
 | File | What it is |
 |---|---|
-| `GIFManagerQml.spec` | PyInstaller onedir spec for the **QML** front-end — the one that ships. `GIFManagerNext.spec` still builds the retired QtWidgets interface and *excludes* Qt Quick; it is kept only for comparison. |
 | `windows/GIFManager.iss` | Inno Setup script. The version arrives as `/DMyAppVersion=` from `gifmanager/__init__.py`, never as a literal. |
 | `linux/AppRun` | AppImage entry point. |
 | `linux/install-bin.sh` | Body of the self-extracting `.bin` (makeself). |
 | `linux/PKGBUILD` | Arch package. `pkgver` is rewritten from `gifmanager/__init__.py`; the payload is staged beside it. |
-| `linux/flatpak/` | Flatpak manifest + AppStream metadata. Installs the prebuilt bundle rather than rebuilding inside the sandbox. |
 
 The version has exactly one authority: `__version__` in `gifmanager/__init__.py`. Nothing here hardcodes a
 number, so a release cannot be labelled with a version the code does not carry.
@@ -70,3 +68,23 @@ Local equivalents / 本地等价命令:
 
     make build-qml                        # the bundle CI packages / CI 打包的那个包
     python -m PyInstaller --noconfirm --clean packaging/GIFManagerQml.spec
+
+## Signing the update manifest / 签名更新清单
+
+`resources/update_signing_key.pem` is the PUBLIC Ed25519 key shipped with the app; the updater
+verifies a signed `latest.json` against it before offering an update. The PRIVATE key must
+never be committed: store its PEM as the `UPDATE_SIGNING_KEY` secret in GitHub Actions. The
+release workflow signs when that secret exists and publishes an unsigned (integrity-only)
+manifest otherwise; the UI states which one it verified.
+
+`resources/update_signing_key.pem` 是随应用发布的 Ed25519 **公钥**；更新器在提供更新前用
+它校验已签名的 `latest.json`。**私钥**绝不能提交：把它的 PEM 存为 GitHub Actions 的
+`UPDATE_SIGNING_KEY` 密钥。发布 workflow 在密钥存在时签名，否则发布仅含完整性校验的未签名
+清单；界面会说明它校验的是哪一种。
+
+Generate a replacement pair with `python tools/generate_update_key.py`; it writes the public
+key into `resources/` and the private key to `packaging/update_signing_key.private.pem`
+(gitignored), which you then move into the secret store and delete locally.
+用 `python tools/generate_update_key.py` 生成新的密钥对：公钥写入 `resources/`，私钥写入
+`packaging/update_signing_key.private.pem`（已被 gitignore），随后把它放进密钥库并删除本地
+文件。

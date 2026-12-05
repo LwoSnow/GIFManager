@@ -162,6 +162,59 @@ def single_instance():
     return service("single_instance")
 
 
+def qq_emoji_accounts(documents=None):
+    # QQ accounts whose personal emoji folder can be imported, when this platform has
+    # QQ. An empty list on every other system, which is the honest answer: the
+    # directory layout is a Tencent-for-Windows fact.
+    #
+    # The reader is a function on the backend module, resolved through the module's
+    # own dictionary for the same reason `path_function` is (the backend may override
+    # it, and `__getattr__` hooks would hide the override).
+    # 存在可导入的 QQ 个人表情目录的账号，前提是本平台有 QQ。其它系统一律返回空列表，
+    # 这是诚实的答案：该目录布局是 Windows 版 QQ 的事实。
+    #
+    # 读取器是后端模块上的函数，经模块自身字典解析，理由与 `path_function` 相同（后端可以
+    # 覆盖它，而 `__getattr__` 钩子会藏起那个覆盖）。
+    import logging
+
+    module = current()._load()
+    reader = module.__dict__.get("qq_emoji_accounts")
+    if not callable(reader):
+        return []
+    try:
+        return list(reader(documents))
+    except Exception:
+        logging.getLogger("GIFManager").exception(
+            "qq_emoji_accounts: the scanner failed")
+        return []
+
+
+def legacy_settings():
+    # The previous release's stored settings, when this platform can still read them.
+    #
+    # 1.0.6 used QSettings, which on Windows lives in the registry; a fresh 2.0
+    # install therefore inherits nothing (theme, send mode, hotkey, ... all reset).
+    # The reader is a plain function on the backend module, resolved through the
+    # module's own dictionary for the same reason `path_function` does.
+    # 上一版本存储的设置，前提是本平台仍能读到它们。
+    #
+    # 1.0.6 使用 QSettings，在 Windows 上它位于注册表；因此全新的 2.0 安装什么都不继承
+    # （主题、发送模式、热键……全部重置）。读取器是后端模块上的普通函数，经模块自身的字典
+    # 解析，理由与 `path_function` 相同。
+    import logging
+
+    module = current()._load()
+    reader = module.__dict__.get("legacy_settings")
+    if not callable(reader):
+        return {}
+    try:
+        return dict(reader() or {})
+    except Exception:
+        logging.getLogger("GIFManager").exception(
+            "legacy_settings: the reader failed")
+        return {}
+
+
 def describe():
     # Diagnostics table: which services the running system actually provides.
     # Used by the settings dialog's "system information" section and by tests.
@@ -205,8 +258,10 @@ __all__ = [
     "hotkeys",
     "input_backend",
     "is_supported",
+    "legacy_settings",
     "path_function",
     "paths",
+    "qq_emoji_accounts",
     "reset_for_tests",
     "scroll",
     "service",

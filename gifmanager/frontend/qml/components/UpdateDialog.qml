@@ -87,6 +87,18 @@ UiDialog {
                                    && updateDialog.updater.staged === true
 
     closePolicy: updateDialog.busy ? Popup.NoAutoClose : Popup.CloseOnEscape
+
+    // A background failure: the download runs on the service's worker thread now,
+    // so its failure reason cannot be a return value of the click handler.
+    // 后台失败：下载现在运行在服务的工作线程上，因此其失败原因不可能是点击处理函数的返回值。
+    Connections {
+        target: updateDialog.hasUpdater ? updateDialog.updater : null
+        function onActionFailed(reason) {
+            if (updateDialog.app)
+                updateDialog.app.showStatus(reason, 4000)
+        }
+    }
+
     // Assigned rather than bound to a local property: `Dialog.title` already exists, and
     // declaring one would shadow it instead of setting it.
     // 赋值而非绑定到本地属性：`Dialog.title` 已存在，再声明一个会遮蔽它而不是设置它。
@@ -96,6 +108,17 @@ UiDialog {
         open()
         if (updateDialog.hasUpdater && !updateDialog.checked)
             updateDialog.updater.check(force === true)
+    }
+
+    // A MANUAL open always checks, even when a result from earlier in this session is
+    // already on hand: a user who asked "is there a new version?" is asking now, and
+    // showing a cached answer without asking is how an update checker loses trust.
+    // "手动"打开总是发起检查，即使本次会话已有结果：问"有新版本吗？"的用户问的是"现在"，
+    // 而不再询问就展示缓存答案是更新检查失去信任的方式。
+    function openManual() {
+        open()
+        if (updateDialog.hasUpdater)
+            updateDialog.updater.check(true)
     }
 
     contentItem: ColumnLayout {
@@ -119,7 +142,11 @@ UiDialog {
             spacing: theme.spacing
             visible: updateDialog.checking
             BusyIndicator {
-                running: true
+                // Bound to visibility: this dialog exists from startup, so a
+                // hard-coded `running: true` animated an invisible spinner forever.
+                // 绑定到可见性：本对话框从启动时就存在，写死 `running: true` 会让一个不可见的
+                // 加载指示器永远转下去。
+                running: visible
                 width: 20
                 height: 20
             }

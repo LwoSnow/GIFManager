@@ -324,6 +324,9 @@ def create_engine(adapter, strict=None):
     return engine, bridge, theme, warnings
 
 
+_FONTS_APPLIED = False
+
+
 def build_application(argv=None):
     # A configured `QApplication`.
     #
@@ -366,8 +369,12 @@ def build_application(argv=None):
     from PySide6.QtGui import QFont
     from PySide6.QtWidgets import QApplication
 
-    QApplication.setHighDpiScaleFactorRoundingPolicy(
-        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    if QApplication.instance() is None:
+        # Only legal BEFORE the application object exists; a caller that created it
+        # first (a test) must not trigger Qt's warning.
+        # 只允许在应用对象存在之前调用；先创建实例的调用方（测试）不应触发 Qt 警告。
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
     # Declare the application id BEFORE the application object exists, and that ordering is the
     # whole point.
@@ -425,12 +432,13 @@ def build_application(argv=None):
     QApplication.setDesktopFileName(APP_ID)
 
     app = QApplication.instance()
-    if app is not None:
-        # An existing instance is reused rather than replaced, because creating a second
-        # one aborts the process — Qt allows exactly one application object per process.
-        # 已有实例会被复用而不是替换，因为创建第二个会中止进程——Qt 每进程只允许一个应用对象。
-        return app
-    app = QApplication(argv if argv is not None else sys.argv)
+    if app is None:
+        app = QApplication(argv if argv is not None else sys.argv)
+    # The application name is set on BOTH paths: a caller that created the instance
+    # first (a test, or an embedding host) must still get the bundled font and the
+    # metadata, otherwise the window uses the system face while QML uses the shipped one.
+    # 两条路径都设置应用名：先创建实例的调用方（测试或嵌入宿主）仍须得到随包字体与元数据，
+    # 否则窗口用系统字面、QML 用随包字体，同一个界面出现两种字体。
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(APP_NAME)
     app.setApplicationVersion(__version__)
@@ -446,9 +454,14 @@ def build_application(argv=None):
     # `addApplicationFont` 只影响之后解析的字族，而 `app.setFont` 会立即捕获字族——因此在这一点之后
     # 注册，会让应用字体仍指向系统字面，而每个显式命名该字族的 QML 元素拿到随包字体。可见的症状是一个
     # 窗口里文字是一种字体、控件是另一种。
+    global _FONTS_APPLIED
+
     from gifmanager.frontend.qml.services import register_bundled_fonts
 
-    fonts_ok, font_families, fonts_reason = register_bundled_fonts()
+    fonts_ok, font_families, fonts_reason = (True, [], "already applied")
+    if not _FONTS_APPLIED:
+        fonts_ok, font_families, fonts_reason = register_bundled_fonts()
+        _FONTS_APPLIED = True
     if not fonts_ok:
         # Not fatal: the platform fallback list still names working families. Logged because "the
         # font I shipped is not being used" is otherwise indistinguishable from "it is".
@@ -487,6 +500,53 @@ def interface_font_families():
     from gifmanager.frontend.qml.services import platform_key
 
     return families_for(platform_key())
+
+
+def seed_legacy_settings():
+    # Seed `settings.json` from 1.0.6's QSettings values, once.
+    #
+    # 1.0.6 kept its settings in the Windows registry (via QSettings); this release
+    # uses a JSON file. Without this step an upgrading user silently loses their
+    # theme, send mode, hotkey, card scale and every other preference. The conversion
+    # lives here rather than in `core` because the hotkey pair needs Qt to interpret,
+    # and it is written only when no settings file exists yet - an existing file is
+    # the user's current state and must never be overwritten.
+    # 从 1.0.6 的 QSettings 取值播种 `settings.json`，只一次。
+    #
+    # 1.0.6 把设置存在 Windows 注册表（经 QSettings）；本发布使用 JSON 文件。没有这一步，
+    # 升级用户会静默失去主题、发送模式、热键、卡片缩放以及其它每一个偏好。转换放在这里而
+    # 不是 `core`，因为热键那一对需要 Qt 来解释；并且只在设置文件尚不存在时写入——已存在的
+    # 文件就是用户当前的状态，绝不可覆盖。
+    from gifmanager.backend.app import install_platform_paths
+    from gifmanager.backend.settings_store import JsonSettingsStore
+    from gifmanager.core import paths
+    from gifmanager.core import settings as schema
+
+    install_platform_paths()
+    target = os.path.join(paths.data_dir(), "settings.json")
+    if os.path.exists(target):
+        return ""
+    from gifmanager import platform as platform_layer
+
+    legacy = platform_layer.legacy_settings()
+    if not legacy:
+        return ""
+    hotkey_storage = None
+    if "hotkey_vk" in legacy or "hotkey_mods" in legacy:
+        from gifmanager.frontend.qt.hotkey_capture import (
+            binding_from_stored_qt,
+        )
+
+        binding = binding_from_stored_qt(legacy.get("hotkey_mods", 0),
+                                         legacy.get("hotkey_vk", 0))
+        if binding.is_set:
+            hotkey_storage = binding.to_storage()
+    mapping = schema.from_legacy(legacy, hotkey_storage=hotkey_storage)
+    if not mapping:
+        return ""
+    JsonSettingsStore(path=target).write_many(mapping)
+    log.info("settings: migrated %d value(s) from 1.0.6", len(mapping))
+    return target
 
 
 def run(argv=None):
@@ -572,8 +632,59 @@ def run(argv=None):
         return 0
 
     backend = None
+    # Initialised BEFORE the try: a startup failure (QML import error, a missing
+    # bundle file, a backend exception) used to reach the `finally` below with this
+    # name unbound, and the resulting UnboundLocalError REPLACED the real error in
+    # the log - the original exception only appeared as "during handling of".
+    # 在 try 之前初始化：启动失败（QML 导入错误、缺文件、后端异常）过去会让下面的 `finally`
+    # 遇到未绑定的名字，由此产生的 UnboundLocalError 在日志里"替换"了真正的错误——原始异常只以
+    # "during handling of" 的形式出现。
+    exit_code = 1
     try:
-        backend = create_backend()
+        # Convert 1.0.6's registry settings before the backend reads (or creates) the
+        # settings file, so the very first run already has the user's preferences.
+        # 在后端读取（或创建）设置文件之前转换 1.0.6 的注册表设置，使首次运行就带上用户
+        # 的偏好。
+        try:
+            seed_legacy_settings()
+        except Exception:
+            log.exception("settings: the 1.0.6 migration failed")
+
+        # Progress for a large first-run migration. The splash is created LAZILY:
+        # a small library finishes before a window could even paint, and a flash is
+        # worse than no splash. `processEvents` is what keeps the splash painting
+        # while the (blocking) adoption runs on this thread.
+        # 首次运行大迁移的进度。启动画面"惰性"创建：小素材库会在窗口来得及绘制之前完成，
+        # 闪一下比不显示更糟。`processEvents` 正是让启动画面在（阻塞的）接收运行于本线程
+        # 时仍能绘制的原因。
+        import threading
+
+        splash = {"window": None}
+        adoption_cancel = threading.Event()
+
+        def adoption_progress(done, total):
+            from gifmanager.frontend.qt.adoption_splash import (
+                AdoptionSplash,
+                MIN_FILES_FOR_SPLASH,
+            )
+
+            window = splash["window"]
+            if window is None:
+                if total < MIN_FILES_FOR_SPLASH:
+                    return
+                window = AdoptionSplash(total,
+                                        on_cancel=adoption_cancel.set)
+                splash["window"] = window
+            window.set_progress(done, total)
+            app.processEvents()
+
+        try:
+            backend = create_backend(adoption_progress=adoption_progress,
+                                     adoption_cancel=adoption_cancel)
+        finally:
+            if splash["window"] is not None:
+                splash["window"].close_splash()
+                app.processEvents()
         adapter = BackendAdapter(backend)
         exit_code = run_with(adapter, app, command_handle=handle)
     finally:

@@ -10,6 +10,7 @@ exercisable without a GUI toolkit.
 import os
 import pathlib
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -339,6 +340,37 @@ class GridLayoutTests(unittest.TestCase):
         self.assertEqual(grid_layout.hit_test(rects, 5, 5), "b")
         self.assertIsNone(grid_layout.hit_test(rects, 50, 50))
 
+    def test_fit_column_count_follows_the_available_width(self):
+        from gifmanager.core import grid_layout
+
+        rows = [{"id": index} for index in range(9)]
+        # 3 columns of 100 + 2 gaps of 8 = 316; 4 would need 424.
+        # 3 列 100 加 2 个 8 的间隔 = 316；4 列需要 424。
+        self.assertEqual(
+            grid_layout.fit_column_count(rows, 316, 8, lambda _r: 100), 3)
+        self.assertEqual(
+            grid_layout.fit_column_count(rows, 423, 8, lambda _r: 100), 3)
+        self.assertEqual(
+            grid_layout.fit_column_count(rows, 424, 8, lambda _r: 100), 4)
+        # A viewport narrower than one card still gets one column, not zero.
+        # 比一张卡还窄的视口仍得到一列，而不是零列。
+        self.assertEqual(
+            grid_layout.fit_column_count(rows, 40, 8, lambda _r: 100), 1)
+
+    def test_fit_column_count_uses_each_column_widest_card(self):
+        from gifmanager.core import grid_layout
+
+        rows = [{"id": 0}, {"id": 1}]
+        widths = {0: 300, 1: 100}
+        # Two columns: 300 + 100 + 8 = 408. One column: max(300, 100) = 300.
+        # (Below MIN_CARD_WIDTH the width is clamped, which is why 100 is used here.)
+        # 两列：300 + 100 + 8 = 408。一列：max(300, 100) = 300。
+        # （低于 MIN_CARD_WIDTH 的宽度会被钳制，因此这里用 100。）
+        self.assertEqual(
+            grid_layout.fit_column_count(rows, 407, 8, lambda r: widths[r["id"]]), 1)
+        self.assertEqual(
+            grid_layout.fit_column_count(rows, 408, 8, lambda r: widths[r["id"]]), 2)
+
     def test_total_height_and_width(self):
         from gifmanager.core import grid_layout
 
@@ -385,6 +417,96 @@ class FileOpsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(fileops.unique_path(tmp, "new.gif"),
                              os.path.join(tmp, "new.gif"))
+
+    def test_adopt_tree_links_images_and_copies_the_database(self):
+        # The first-run migration must not copy gigabytes of stickers, and it must
+        # not let the new library write into the OLD database. Both are checked here.
+        # 首次运行迁移不得复制数 GB 的表情图片，也不得让新库写进"旧"数据库。两者在此
+        # 检查。
+        import tempfile
+
+        from gifmanager.core import fileops
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "legacy")
+            target = os.path.join(tmp, "current")
+            os.makedirs(os.path.join(source, "emojis", "Group"))
+            db_path = os.path.join(source, "emoji.db")
+            with open(db_path, "wb") as handle:
+                handle.write(b"legacy-database")
+            image_path = os.path.join(source, "emojis", "Group", "a.gif")
+            with open(image_path, "wb") as handle:
+                handle.write(b"GIF89a" + b"\x00" * 20)
+
+            counts = fileops.adopt_tree(source, target)
+            self.assertEqual(counts["files"], 2)
+            self.assertEqual(counts["failed"], 0)
+
+            calls = []
+            second = fileops.adopt_tree(source, os.path.join(tmp, "again"),
+                                        progress=lambda done, total: calls.append(
+                                            (done, total)))
+            self.assertEqual(second["failed"], 0)
+            self.assertTrue(calls, "the progress callback was never invoked")
+            # The last report must settle at 100%, or a progress bar would hang
+            # one file short.
+            # 最后一次报告必须停在 100%，否则进度条会差一个文件停住。
+            self.assertEqual(calls[0], (0, 2))
+            self.assertEqual(calls[-1], (2, 2))
+
+            copied_db = os.path.join(target, "emoji.db")
+            self.assertTrue(os.path.isfile(copied_db))
+            # The database is a real copy: writing it must not touch the source.
+            # 数据库是真正的副本：写它不得影响源文件。
+            with open(copied_db, "ab") as handle:
+                handle.write(b"-new")
+            with open(db_path, "rb") as handle:
+                self.assertEqual(handle.read(), b"legacy-database")
+
+            copied_image = os.path.join(target, "emojis", "Group", "a.gif")
+            self.assertTrue(os.path.isfile(copied_image))
+            hardlinked = False
+            try:
+                hardlinked = os.path.samefile(image_path, copied_image)
+            except OSError:
+                hardlinked = False
+            if hardlinked:
+                # Deleting the new path must leave the old library intact.
+                # 删掉新路径不得破坏旧库。
+                os.remove(copied_image)
+                self.assertTrue(os.path.isfile(image_path))
+
+            # A second run is idempotent and must not overwrite what exists.
+            # 第二次运行是幂等的，且不得覆盖已存在的内容。
+            again = fileops.adopt_tree(source, target)
+            self.assertEqual(again["failed"], 0)
+            with open(copied_db, "rb") as handle:
+                self.assertTrue(handle.read().endswith(b"-new"))
+
+    def test_adopt_tree_falls_back_to_copying(self):
+        import tempfile
+        from unittest import mock
+
+        from gifmanager.core import fileops
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "legacy")
+            target = os.path.join(tmp, "current")
+            os.makedirs(os.path.join(source, "emojis"))
+            image_path = os.path.join(source, "emojis", "b.gif")
+            with open(image_path, "wb") as handle:
+                handle.write(b"GIF89a" + b"\x00" * 4)
+
+            def no_links(*_args, **_kwargs):
+                raise OSError("hard links are not supported here")
+
+            with mock.patch.object(fileops.os, "link", no_links):
+                counts = fileops.adopt_tree(source, target)
+            self.assertEqual(counts["copied"], 1)
+            copied = os.path.join(target, "emojis", "b.gif")
+            self.assertTrue(os.path.isfile(copied))
+            with open(copied, "rb") as handle:
+                self.assertTrue(handle.read().startswith(b"GIF89a"))
 
     def test_copy_upgrades_gif87a_header(self):
         import tempfile
@@ -654,6 +776,390 @@ class PathTests(unittest.TestCase):
         base = os.path.join(os.sep, "tmp", "gm-base")
         self.assertEqual(os.path.dirname(paths.database_path(base)), base)
         self.assertEqual(os.path.dirname(paths.emojis_dir(base)), base)
+
+
+class LegacyMigrationTests(unittest.TestCase):
+    # The 1.0.6 -> 2.0 conversions. These are the paths an upgrading user walks,
+    # and each of them failed silently before it was written.
+    # 1.0.6 -> 2.0 的转换。这些是升级用户会走的路径，而其中每一条在被写出之前都是静默失败的。
+
+    def test_release_tag_parses_through_prefixes(self):
+        from gifmanager.core import version
+
+        self.assertEqual(version.parse_tag_version("Update-v1.0.6"), (1, 0, 6))
+        self.assertEqual(version.parse_tag_version("v2.0.0"), (2, 0, 0))
+        self.assertEqual(version.parse_tag_version("release-2.1.0"), (2, 1, 0))
+        self.assertIsNone(version.parse_tag_version("nightly"))
+        self.assertIsNone(version.parse_tag_version(None))
+
+    def test_legacy_percentages_become_fractions(self):
+        from gifmanager.core import settings
+
+        mapped = settings.from_legacy({"card_scale": "150", "hover_zoom": "130",
+                                       "theme": "light", "send_mode": "1"})
+        self.assertAlmostEqual(mapped["card_scale"], 1.5)
+        self.assertAlmostEqual(mapped["hover_zoom"], 1.3)
+        self.assertEqual(mapped["theme"], "light")
+        self.assertEqual(mapped["send_mode"], "1")
+        applied = settings.from_mapping(mapped)
+        self.assertAlmostEqual(applied.card_scale, 1.5)
+        self.assertAlmostEqual(applied.hover_zoom, 1.3)
+        self.assertEqual(applied.send_mode, settings.SEND_MODE_IMAGE)
+
+    def test_legacy_skips_empty_and_unknown_values(self):
+        from gifmanager.core import settings
+
+        mapped = settings.from_legacy({"theme": "", "not_a_setting": "x",
+                                       "language": None})
+        self.assertEqual(mapped, {})
+
+    def test_legacy_hotkey_is_taken_from_the_injected_storage(self):
+        from gifmanager.core import settings
+
+        mapped = settings.from_legacy(
+            {"theme": "dark"},
+            hotkey_storage={"modifiers": 3, "key": "F9"})
+        self.assertEqual(mapped["hotkey"], {"modifiers": 3, "key": "F9"})
+
+
+class BuiltinNameTests(unittest.TestCase):
+    def test_a_seeded_name_is_recognised_across_releases(self):
+        from gifmanager.core.store import schema
+
+        self.assertTrue(schema.builtin_name_is_default("全部", schema.ROLE_ALL))
+        self.assertTrue(schema.builtin_name_is_default("All", schema.ROLE_ALL))
+        self.assertTrue(schema.builtin_name_is_default("默认", schema.ROLE_DEFAULT))
+        self.assertTrue(schema.builtin_name_is_default("默认表情",
+                                                       schema.ROLE_DEFAULT))
+        self.assertTrue(schema.builtin_name_is_default("Default Expression",
+                                                       schema.ROLE_DEFAULT))
+
+    def test_a_renamed_builtin_is_not_treated_as_a_default(self):
+        from gifmanager.core.store import schema
+
+        self.assertFalse(schema.builtin_name_is_default("我的全部", schema.ROLE_ALL))
+        self.assertFalse(schema.builtin_name_is_default("", schema.ROLE_ALL))
+
+
+class UpdateReleaseTests(unittest.TestCase):
+    # The GitHub fallback, exercised with synthetic payloads: no network.
+    # GitHub 回退，用合成载荷演练：不联网。
+
+    def _payload(self):
+        return {
+            "tag_name": "Update-v9.9.9",
+            "body": "notes",
+            "published_at": "2026-01-02T03:04:05Z",
+            "assets": [
+                {"name": "GIFManager-9.9.9-linux-x86_64.AppImage",
+                 "browser_download_url": "https://example.invalid/app.AppImage",
+                 "size": 100, "digest": "sha256:" + "a" * 64},
+                {"name": "GIFManager-Setup-9.9.9.exe",
+                 "browser_download_url": "https://example.invalid/setup.exe",
+                 "size": 200, "digest": "sha256:" + "b" * 64},
+            ],
+        }
+
+    def test_asset_is_chosen_for_the_platform(self):
+        from gifmanager.core import updater
+
+        windows = updater.choose_asset(self._payload()["assets"], "windows")
+        self.assertTrue(windows["name"].endswith(".exe"))
+        linux = updater.choose_asset(self._payload()["assets"], "linux")
+        self.assertTrue(linux["name"].endswith(".AppImage"))
+        self.assertIsNone(updater.choose_asset(self._payload()["assets"], "macos"))
+
+    def test_release_becomes_a_manifest_shaped_description(self):
+        from gifmanager.core import updater
+
+        parsed = updater.release_from_github(self._payload(), "windows")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["version"], "9.9.9")
+        self.assertEqual(parsed["url"], "https://example.invalid/setup.exe")
+        self.assertEqual(parsed["size"], 200)
+        self.assertEqual(parsed["sha256"], "b" * 64)
+        self.assertEqual(parsed["notes"], "notes")
+
+    def test_a_release_with_no_installable_asset_is_refused(self):
+        from gifmanager.core import updater
+
+        payload = {"tag_name": "v9.9.9", "assets": []}
+        self.assertIsNone(updater.release_from_github(payload, "windows"))
+
+    def test_an_unverifiable_download_is_refused_before_the_transfer(self):
+        from gifmanager.core import updater
+
+        result = updater.download("http://127.0.0.1:9/never", "unused.bin")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["state"], updater.STATE_INVALID)
+
+
+class LogRotationTests(unittest.TestCase):
+    # Per-session log files accumulate; pruning must keep the newest and remove the
+    # rest, without ever deleting the file of the session that is starting.
+    # 每次会话一个日志文件会不断累积；修剪必须保留最新的、删掉其余的，并且绝不删除正在
+    # 启动的这次会话的文件。
+
+    def _make_logs(self, directory, count, age_days):
+        import time
+
+        now = time.time()
+        paths = []
+        for index in range(count):
+            path = os.path.join(directory, f"202601{index:02d}_000000.log")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            stamp = now - age_days * 86400 - index
+            os.utime(path, (stamp, stamp))
+            paths.append(path)
+        return paths, now
+
+    def test_prune_keeps_the_newest_files(self):
+        import tempfile
+
+        from gifmanager.core import logging_setup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, now = self._make_logs(tmp, 5, age_days=1)
+            removed = logging_setup.prune_logs(tmp, keep=2, max_age_days=30,
+                                               now=now)
+            self.assertEqual(removed, 3)
+            remaining = sorted(name for name in os.listdir(tmp)
+                               if name.endswith(".log"))
+            self.assertEqual(len(remaining), 2)
+            self.assertIn(os.path.basename(paths[0]), remaining)
+
+    def test_prune_never_deletes_the_only_file(self):
+        import tempfile
+
+        from gifmanager.core import logging_setup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # A restored backup or a clock change can leave one very old file; it is
+            # still this session's predecessors and the newest file present.
+            # 恢复备份或时钟变更可能留下一个很旧的文件；它仍是本次会话的前代，也是现有
+            # 最新的文件。
+            _paths, now = self._make_logs(tmp, 1, age_days=100)
+            removed = logging_setup.prune_logs(tmp, keep=30, max_age_days=30,
+                                               now=now)
+            self.assertEqual(removed, 0)
+            self.assertEqual(len(os.listdir(tmp)), 1)
+
+    def test_prune_drops_expired_files_beyond_the_keep_window(self):
+        import tempfile
+
+        from gifmanager.core import logging_setup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _paths, now = self._make_logs(tmp, 3, age_days=100)
+            removed = logging_setup.prune_logs(tmp, keep=30, max_age_days=30,
+                                               now=now)
+            self.assertEqual(removed, 2)
+            self.assertEqual(len(os.listdir(tmp)), 1)
+
+
+class UpdateManifestTests(unittest.TestCase):
+    # The manifest now carries one entry per platform, and the download verifies an
+    # optional MD5 as well as the SHA-256. Both are what make a release published by
+    # CI verifiable without a signature.
+    # 清单现在按平台携带条目，下载除 SHA-256 外还校验可选的 MD5。两者共同使 CI 发布的版本
+    # 在无签名的情况下仍可校验。
+
+    def test_platform_entry_is_selected(self):
+        from gifmanager.core import updater
+
+        payload = {"version": "2.0.0", "assets": {
+            "windows": {"url": "https://example/win.exe", "sha256": "a" * 64,
+                        "size": 10},
+            "linux": {"url": "https://example/linux.AppImage",
+                      "sha256": "b" * 64, "size": 20},
+        }}
+        parsed = updater.parse_manifest(payload, "linux")
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["url"], "https://example/linux.AppImage")
+        self.assertEqual(parsed["size"], 20)
+        missing = updater.parse_manifest(payload, "macos")
+        self.assertFalse(missing["ok"])
+
+    def test_download_without_any_check_is_refused(self):
+        from gifmanager.core import updater
+
+        result = updater.download("file:///does-not-matter", "/tmp/none")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["state"], updater.STATE_INVALID)
+
+    def test_download_verifies_md5(self):
+        import hashlib
+        import pathlib
+        import tempfile
+
+        from gifmanager.core import updater
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "payload.bin")
+            with open(source, "wb") as handle:
+                handle.write(b"payload")
+            target = os.path.join(tmp, "out.bin")
+            url = pathlib.Path(source).as_uri()
+            good = updater.download(
+                url, target,
+                expected_md5=hashlib.md5(b"payload").hexdigest())
+            self.assertTrue(good["ok"], good)
+            self.assertEqual(good["md5"],
+                             hashlib.md5(b"payload").hexdigest())
+            bad = updater.download(url, target, expected_md5="0" * 32)
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["state"], updater.STATE_CORRUPT)
+
+    def test_manifest_builder_hashes_installers(self):
+        import hashlib
+        import importlib.util
+        import pathlib
+        import tempfile
+
+        tool = (pathlib.Path(__file__).resolve().parents[2] / "tools"
+                / "make_update_manifest.py")
+        spec = importlib.util.spec_from_file_location("manifest_tool", str(tool))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            windows = os.path.join(tmp, "GIFManager-Setup-2.0.0.exe")
+            linux = os.path.join(tmp, "GIFManager-2.0.0-linux-x86_64.AppImage")
+            with open(windows, "wb") as handle:
+                handle.write(b"win")
+            with open(linux, "wb") as handle:
+                handle.write(b"linux")
+            manifest = module.build_manifest(
+                [windows, linux], "2.0.0", "LwoSnow/GIFManager",
+                published="2026-01-01")
+            self.assertEqual(manifest["version"], "2.0.0")
+            self.assertIn("windows", manifest["assets"])
+            self.assertIn("linux", manifest["assets"])
+            entry = manifest["assets"]["windows"]
+            self.assertEqual(entry["sha256"], hashlib.sha256(b"win").hexdigest())
+            self.assertEqual(entry["md5"], hashlib.md5(b"win").hexdigest())
+            self.assertEqual(entry["size"], 3)
+            self.assertEqual(entry["version"], "2.0.0")
+            self.assertEqual(entry["platform"], "windows")
+            self.assertIn("/releases/download/v2.0.0/", entry["url"])
+
+    def test_signature_verifies_and_tampering_fails(self):
+        import base64
+        import tempfile
+        from unittest import mock
+
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+        )
+
+        from gifmanager.core import updater
+
+        private = Ed25519PrivateKey.generate()
+        public_pem = private.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo)
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = os.path.join(tmp, "public.pem")
+            with open(key_path, "wb") as handle:
+                handle.write(public_pem)
+            entry = {"url": "https://example/app.exe", "sha256": "a" * 64,
+                     "md5": "b" * 32, "size": 3,
+                     "version": "2.0.0", "platform": "windows"}
+            signature = base64.b64encode(
+                private.sign(updater.canonical_asset_payload(entry))).decode()
+            with mock.patch.object(updater, "public_key_path",
+                                   return_value=key_path):
+                self.assertTrue(updater.verify_asset_signature(entry, signature))
+                tampered = dict(entry, size=4)
+                self.assertFalse(
+                    updater.verify_asset_signature(tampered, signature))
+                manifest = {"version": "2.0.0",
+                            "assets": {"windows": dict(entry,
+                                                       signature=signature)}}
+                parsed = updater.parse_manifest(manifest, "windows")
+                self.assertTrue(parsed["signatureValid"])
+                parsed_bad = updater.parse_manifest(
+                    {"version": "2.0.0",
+                     "assets": {"windows": dict(tampered,
+                                                signature=signature)}},
+                    "windows")
+                self.assertFalse(parsed_bad["signatureValid"])
+                # A valid signature must not be replayable under a downgraded
+                # version: version is part of the signed payload.
+                # 合法签名不得在降级版本下重放：版本属于签名载荷。
+                replay = updater.parse_manifest(
+                    {"version": "1.0.0",
+                     "assets": {"windows": dict(
+                         {k: v for k, v in entry.items()
+                          if k not in ("version", "platform")},
+                         signature=signature)}},
+                    "windows")
+                self.assertFalse(replay["signatureValid"])
+
+
+class AnimationConversionTests(unittest.TestCase):
+    # Animated conversion must NOT depend on ffmpeg: Pillow keeps every frame for
+    # animated WebP/APNG, and MJPEG is split by marker scanning.
+    # 动画转换不得依赖 ffmpeg：Pillow 为动画 WebP/APNG 保留全部帧，MJPEG 则由标记扫描拆分。
+
+    def _converter(self):
+        from gifmanager.core.imaging.converter import MediaConverter
+
+        return MediaConverter(ffmpeg_enabled=False, max_dim=512)
+
+    @staticmethod
+    def _frames(path):
+        from PIL import Image
+
+        with Image.open(path) as image:
+            return int(getattr(image, "n_frames", 1))
+
+    def test_animated_webp_keeps_frames_without_ffmpeg(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "anim.webp")
+            dst = os.path.join(tmp, "anim.gif")
+            frames = [Image.new("RGB", (32, 32), colour)
+                      for colour in ((200, 30, 30), (30, 200, 30),
+                                     (30, 30, 200))]
+            frames[0].save(src, "WEBP", save_all=True,
+                           append_images=frames[1:], duration=100, loop=0)
+            self.assertTrue(self._converter().convert_to_gif(src, dst))
+            self.assertEqual(self._frames(dst), 3)
+
+    def test_animated_png_keeps_frames_without_ffmpeg(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "anim.png")
+            dst = os.path.join(tmp, "anim.gif")
+            frames = [Image.new("RGB", (32, 32), colour)
+                      for colour in ((200, 30, 30), (30, 30, 200))]
+            frames[0].save(src, "PNG", save_all=True,
+                           append_images=frames[1:], duration=100, loop=0)
+            self.assertTrue(self._converter().convert_to_gif(src, dst))
+            self.assertEqual(self._frames(dst), 2)
+
+    def test_mjpeg_keeps_frames_without_ffmpeg(self):
+        from io import BytesIO
+
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "movie.jpg")
+            dst = os.path.join(tmp, "movie.gif")
+            pieces = []
+            for colour in ((10, 20, 30), (200, 10, 10)):
+                buffer = BytesIO()
+                Image.new("RGB", (24, 24), colour).save(buffer, "JPEG")
+                pieces.append(buffer.getvalue())
+            with open(src, "wb") as handle:
+                handle.write(b"".join(pieces))
+            self.assertTrue(self._converter().convert_to_gif(src, dst))
+            self.assertEqual(self._frames(dst), 2)
 
 
 if __name__ == "__main__":

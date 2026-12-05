@@ -31,6 +31,16 @@ LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 # Log file name pattern / 日志文件名模式
 LOG_FILE_PATTERN = "%Y%m%d_%H%M%S.log"
 
+# Rotation policy. One file per session means a file per launch; without a limit the
+# directory grows forever. Keep the newest N files and drop anything older than M
+# days. Checked once per start, which is cheap (one listdir) and enough: a session
+# cannot create hundreds of files.
+# 轮转策略。每次会话一个文件意味着每启动一次一个文件；没有上限时目录会无限增长。保留最新
+# N 个文件，并丢弃早于 M 天的文件。每次启动检查一次，代价很低（一次 listdir）且足够：
+# 一次会话不可能创建上百个文件。
+MAX_LOG_FILES = 30
+MAX_LOG_AGE_DAYS = 30
+
 _logger = None
 _handler = None
 _lock = threading.RLock()
@@ -71,6 +81,21 @@ def _init():
     logger.setLevel(logging.DEBUG)
     logger.propagate = False  # avoid duplicate output through the root logger / 避免经根日志器重复输出
 
+    # Drop handlers from a previous `_init`/`clear_logs`. `clear_logs` only tracked the
+    # FILE handler, so the console handler stayed attached; the next `_init` added another
+    # one and every line was printed once per accumulated handler (measured: three
+    # handlers after two clears). The logger is a process-wide singleton, so its handler
+    # list is the one place that has to be reset.
+    # 丢弃上一次 `_init`/`clear_logs` 留下的处理器。`clear_logs` 只跟踪"文件"处理器，因此
+    # 控制台处理器留在上面；下一次 `_init` 又加一个，于是每一行会按累积的处理器数量重复打印
+    # （实测：两次清除后有三个处理器）。日志器是进程级单例，它的处理器列表是唯一必须重置的地方。
+    for existing in list(logger.handlers):
+        try:
+            logger.removeHandler(existing)
+            existing.close()
+        except Exception:
+            pass
+
     formatter = logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT)
 
     try:
@@ -92,6 +117,14 @@ def _init():
         logger.addHandler(console)
 
     _logger = logger
+    # Rotate BEFORE the banner, so the "log file" line and the pruned directory
+    # describe the same state. Failure here must never stop startup.
+    # 在写会话横幅"之前"轮转，使"日志文件"那一行与修剪后的目录描述同一状态。此处失败绝不能
+    # 阻止启动。
+    try:
+        prune_logs(directory)
+    except Exception:
+        logger.exception("logging: pruning old logs failed")
     logger.info("=== GIFManager session started ===")
     logger.info("Version: %s", _version())
     logger.info("Log file: %s", path)
@@ -202,12 +235,58 @@ def _format_exception(args):
     return traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
 
 
+# Delete superseded log files: keep the newest `keep`, drop anything older than
+# `max_age_days`. Returns how many files were removed.
+#
+# The newest file is ALWAYS kept, even when its mtime looks old: a clock change or a
+# restored backup must not delete the log of the session that is starting.
+# 删除被取代的日志文件：保留最新 `keep` 个，并丢弃早于 `max_age_days` 的文件。返回删除
+# 数量。
+#
+# 最新文件"总是"保留，即使它的 mtime 看起来很久：时钟变更或恢复备份不得删掉正在启动的这次
+# 会话的日志。
+def prune_logs(directory, keep=MAX_LOG_FILES, max_age_days=MAX_LOG_AGE_DAYS,
+               now=None):
+    import time
+
+    current = time.time() if now is None else float(now)
+    cutoff = current - max(0, int(max_age_days)) * 86400
+    try:
+        names = [name for name in os.listdir(directory)
+                 if name.endswith(".log")]
+    except OSError:
+        return 0
+    entries = []
+    for name in names:
+        path = os.path.join(directory, name)
+        try:
+            entries.append((os.path.getmtime(path), name, path))
+        except OSError:
+            continue
+    entries.sort(reverse=True)
+    removed = 0
+    for index, (mtime, _name, path) in enumerate(entries):
+        if index == 0:
+            continue
+        if index < max(1, int(keep)) and mtime >= cutoff:
+            continue
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 __all__ = [
     "LOGGER_NAME",
+    "MAX_LOG_AGE_DAYS",
+    "MAX_LOG_FILES",
     "clear_logs",
     "get_logger",
     "init_logger",
     "install_excepthook",
     "install_thread_excepthook",
+    "prune_logs",
     "logs_dir",
 ]

@@ -174,21 +174,24 @@ UiDialog {
             visible: groupDialog.creating
 
             Label {
-                text: groupDialog.app.tr("group_type")
+                text: groupDialog.app.trE("group_type",
+                                          groupDialog.app.languageEpoch)
                 color: theme.text
                 font.pixelSize: theme.fontSizeBody
             }
 
             UiRadioButton {
                 id: typeImage
-                text: groupDialog.app.tr("new_image_group")
+                text: groupDialog.app.trE("new_image_group",
+                                          groupDialog.app.languageEpoch)
                 checked: !groupDialog.textType
                 onCheckedChanged: if (checked) groupDialog.textType = false
             }
 
             UiRadioButton {
                 id: typeText
-                text: groupDialog.app.tr("new_text_group")
+                text: groupDialog.app.trE("new_text_group",
+                                          groupDialog.app.languageEpoch)
                 checked: groupDialog.textType
                 onCheckedChanged: if (checked) groupDialog.textType = true
             }
@@ -218,7 +221,11 @@ UiDialog {
                 // 因为没有东西能触达该字段：从 Python 无法按类找到 QML 类型，因此显式名称是唯一把手。
                 objectName: "groupNameField"
                 Layout.fillWidth: true
-                enabled: !groupDialog.targetBuiltin
+                // Builtin groups are renameable: their identity is the stored role,
+                // not the name. The field was disabled here, which together with the
+                // bridge's refusal made a renamed group impossible to restore.
+                // 内置分组可以重命名：它们的身份是存储的角色而不是名称。该字段过去在此被禁用，
+                // 加上桥的拒绝，使一个被改过名的分组无法恢复原名。
                 selectByMouse: true
                 placeholderText: groupDialog.app.trE("group_name", groupDialog.app.languageEpoch)
                 // NO `background` override.

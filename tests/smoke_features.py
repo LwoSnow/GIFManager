@@ -132,18 +132,27 @@ def main():
         if empty.get("messageKey") == duplicate.get("messageKey"):
             problems.append("an empty name and a duplicate name gave the same message")
 
-        section("group management: a built-in group is protected")
+        section("group management: a built-in group is renameable, not deletable")
         builtin_id = backend.store._all_group_id()
         info = bridge.groupInfo(builtin_id)
         print("builtin info      :", info)
         if not info.get("builtin"):
             problems.append("the All group does not report itself as built-in")
+        original_name = info.get("name")
+        # Renaming a builtin is allowed: its identity is `builtin_role`, and 1.0.6
+        # allowed it too. Deleting it is still refused.
+        # 重命名内置组是允许的：它的身份是 `builtin_role`，1.0.6 也允许；删除仍被拒绝。
         renamed = bridge.renameGroup(builtin_id, "Hacked")
         deleted = bridge.deleteGroup(builtin_id)
         print("rename builtin    :", renamed.get("messageKey"))
         print("delete builtin    :", deleted.get("messageKey"))
-        if renamed.get("ok") or deleted.get("ok"):
-            problems.append("a built-in group could be renamed or deleted")
+        if not renamed.get("ok"):
+            problems.append("a built-in group could not be renamed")
+        if deleted.get("ok"):
+            problems.append("a built-in group could be deleted")
+        restored = bridge.renameGroup(builtin_id, original_name)
+        if not restored.get("ok"):
+            problems.append("renaming the built-in group back failed")
 
         section("group management: rename and delete")
         target = created["id"]
@@ -160,20 +169,71 @@ def main():
             problems.append("renaming to the same name reported success")
 
         # Deleting the group the library is showing must move the selection off it, or
-        # the grid would show an empty view of a group that no longer exists.
+        # the grid would show an empty view of a group that no longer exists. It lands
+        # on the group BEFORE the deleted one, like 1.0.6.
         # 删除表情库正在显示的分组必须把选中项移开，否则网格会为一个不再存在的分组显示空视图。
+        # 它会落到被删分组"之前"那个分组，与 1.0.6 一致。
         bridge.selectGroup(target)
         app.processEvents()
         deleted = bridge.deleteGroup(target)
         app.processEvents()
         print("delete            :", deleted)
-        print("selection after   :", bridge.groups.currentId, "(expected -1)")
+        print("selection after   :", bridge.groups.currentId,
+              "(expected the previous group, not", target, ")")
         if not deleted.get("ok"):
             problems.append(f"deleting failed: {deleted}")
-        if bridge.groups.currentId != -1:
+        if bridge.groups.currentId == target:
             problems.append(
                 f"the selection stayed on the deleted group "
                 f"({bridge.groups.currentId})")
+
+        # ---- delete scoping / 删除范围 ---------------------------------------
+        section("delete is scoped to the view")
+        # The same picture in two groups is one picture, but a delete made while
+        # looking at ONE group must leave the other alone - the previous version
+        # expanded to every copy in every view and silently emptied the other group.
+        # 同一张图存在两个分组里仍是一张图，但在"一个"分组里做的删除必须放过另一个——
+        # 上一版在每个视图都展开到所有副本，静默清空了另一个分组。
+        from PIL import Image
+
+        left = bridge.createGroup("删除左", "image")["id"]
+        right = bridge.createGroup("删除右", "image")["id"]
+        shared = os.path.join(tmp, "shared.png")
+        Image.new("RGB", (24, 24), (10, 120, 200)).save(shared)
+        backend.store.import_emoji(left, shared, auto_convert=False)
+        backend.store.import_emoji(right, shared, auto_convert=False)
+        left_rows = backend.store.get_emojis_by_group(left)
+        right_rows = backend.store.get_emojis_by_group(right)
+        print("copies in left    :", len(left_rows))
+        print("copies in right   :", len(right_rows))
+        if len(left_rows) != 1 or len(right_rows) != 1:
+            problems.append("importing the same picture into two groups failed")
+        # Load the group first: `copiesForSticker` answers for a CARD on screen, and
+        # the bridge resolves it through the loaded sticker model.
+        # 先加载该分组：`copiesForSticker` 针对的是屏幕上的"卡片"，桥通过已加载的贴纸模型
+        # 解析它。
+        bridge.selectGroup(left)
+        copies = bridge.copiesForSticker(left_rows[0]["id"]) if left_rows else []
+        print("copiesForSticker  :", len(copies),
+              [entry.get("groupName") for entry in copies])
+        if len(copies) != 2:
+            problems.append(f"copiesForSticker listed {len(copies)} copies, expected 2")
+        bridge.deleteSticker(left_rows[0]["id"])
+        surviving = backend.store.get_emojis_by_group(right)
+        print("right after group delete:", len(surviving))
+        if len(surviving) != 1:
+            problems.append("deleting in one group also removed the other group's copy")
+        # In the All view the card stands for every copy, so there the delete DOES
+        # remove them together.
+        # 在"全部"视图里一张卡代表所有副本，因此那里的删除"确实"会一并移除。
+        bridge.selectGroup(-1)
+        bridge.deleteSticker(surviving[0]["id"])
+        remaining = backend.store.get_emojis_by_group(right)
+        print("right after all-view delete:", len(remaining))
+        if remaining:
+            problems.append("deleting from the All view left copies behind")
+        backend.store.delete_group(left)
+        backend.store.delete_group(right)
 
         # ---- text stickers / 文字贴纸 ---------------------------------------
         section("text stickers: creation into a text group")
@@ -335,9 +395,13 @@ def main():
                     f"a wrong digest gave state {bad_result.get('state')!r}")
 
             # A TRUNCATED transfer must be caught by the size check before hashing.
-            # "被截断"的传输必须被大小检查在哈希前抓到。
+            # The digest is required now (`size` alone is no longer accepted as a check),
+            # so the size check is exercised with a real digest present.
+            # "被截断"的传输必须被大小检查在哈希前抓到。现在要求摘要（仅 `size` 不再被当作
+            # 校验），因此这里带着真实摘要来验证尺寸检查。
             short_result = updater_core.download(f"{base}/setup.exe",
                                                  os.path.join(tmp, "short.bin"),
+                                                 expected_sha256=good_sha,
                                                  expected_size=len(payload) + 100)
             print("  truncated        :", short_result.get("state"), "|",
                   str(short_result.get("reason"))[:56])

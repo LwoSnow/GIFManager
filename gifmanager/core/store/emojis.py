@@ -37,6 +37,31 @@ def text_display_name(text):
     return text[:TEXT_DISPLAY_LENGTH] + ("..." if len(text) > TEXT_DISPLAY_LENGTH else "")
 
 
+# Largest number of ids bound into one `IN (?,?,...)`.
+#
+# SQLite's compiled-in host-parameter limit is 32766 on the versions this project
+# runs on, and exceeding it raises "too many SQL variables" - which on a
+# select-all + delete in a very large library meant the deletion failed outright,
+# with nothing removed. 500 keeps every statement small and its plan cheap.
+# 一条 `IN (?,?,...)` 中绑定的最大 id 数。
+#
+# 本项目运行的 SQLite 版本中宿主参数上限为 32766，超过即 "too many SQL variables"
+# ——在超大素材库里"全选删除"会遇到它，整次删除直接失败、一条都没删。500 让每条语句
+# 都足够小、执行计划也廉价。
+SQL_BATCH = 500
+
+
+def id_batches(ids, size=SQL_BATCH):
+    # Split ids into lists small enough to bind into one statement.
+    # 把 id 拆成小到可绑进单条语句的列表。
+    for start in range(0, len(ids), size):
+        yield ids[start:start + size]
+
+
+def _placeholders(count):
+    return ",".join("?" for _ in range(count))
+
+
 class EmojiRepository:
     # Emoji rows: queries, hashes, imports, text entries, moves and deletes.
     # 表情行：查询、哈希、导入、文字条目、移动与删除。
@@ -54,10 +79,15 @@ class EmojiRepository:
             where += " AND e.original_name LIKE ? ESCAPE '\\'"
             args.append(f"%{self._escape_like(keyword)}%")
         rows = self._conn.execute(
-            "SELECT e.* FROM emojis e JOIN groups g ON e.group_id=g.id "
-            f"WHERE {where} "
-            "GROUP BY e.content_hash "
-            "ORDER BY MAX(e.sort_order), MAX(e.created_at) DESC",
+            "WITH folded AS ("
+            "  SELECT MIN(e.id) AS id,"
+            "         MAX(e.sort_order) AS sort_order,"
+            "         MAX(e.created_at) AS created_at"
+            "  FROM emojis e JOIN groups g ON e.group_id=g.id "
+            f" WHERE {where} GROUP BY e.content_hash"
+            ") "
+            "SELECT e.* FROM emojis e JOIN folded f ON e.id=f.id "
+            "ORDER BY f.sort_order, f.created_at DESC",
             args,
         ).fetchall()
         return [dict(r) for r in rows]
@@ -91,9 +121,16 @@ class EmojiRepository:
         return self._conn.execute("SELECT COUNT(*) FROM emojis").fetchone()[0]
 
     def count_image_emojis(self):
+        # The All badge must use the SAME folding as the All grid: one card per
+        # content hash. Counting raw rows made the badge say "6" while the grid
+        # showed 4 folded cards.
+        # "全部"角标必须使用与"全部"网格相同的折叠口径：每个内容哈希一张卡。按原始行数
+        # 统计会让角标显示 6、网格只显示 4 张折叠卡。
         return self._conn.execute(
-            "SELECT COUNT(*) FROM emojis e JOIN groups g ON e.group_id=g.id "
-            "WHERE g.type='image'").fetchone()[0]
+            "SELECT COUNT(DISTINCT e.content_hash) FROM emojis e "
+            "JOIN groups g ON e.group_id=g.id "
+            "WHERE g.type='image' AND e.filename != '' "
+            "AND e.content_hash != ''").fetchone()[0]
 
     def count_emojis_in_group(self, group_id):
         return self._conn.execute(
@@ -126,10 +163,27 @@ class EmojiRepository:
         # The All view folds rows by content hash, so deleting only the folded
         # representative left the other copies in place and the user saw
         # stickers that "would not go away" after select-all + delete.
+        #
+        # # One query per batch instead of one per hash
+        #
+        # The expansion used to run `SELECT id FROM emojis WHERE content_hash=?`
+        # once per distinct hash: a select-all + delete of 5000 folded rows cost
+        # 5001 statements (43.8 ms measured), and 40000 ids failed outright on
+        # SQLite's host-parameter limit. Both halves now go through `id_batches`,
+        # so the statement count is `2 * ceil(n / SQL_BATCH)` and no input size
+        # can overflow the parameter list.
         # 所有内容哈希与给定 id 之一相同的行（跨分组），并包含这些 id 本身。
         #
         # "全部"视图按内容哈希折叠行，只删除折叠后的代表行会让其余副本残留，用户
         # 看到的是全选删除后"删不干净"。
+        #
+        # # 每个批次一条查询，而不是每个哈希一条
+        #
+        # 展开过去对"每一个不同哈希"执行一次 `SELECT id FROM emojis WHERE
+        # content_hash=?`：全选删除 5000 个折叠行要 5001 条语句（实测 43.8 毫秒），
+        # 而 40000 个 id 会因 SQLite 的宿主参数上限直接失败。现在两半都经
+        # `id_batches`，语句数为 `2 * ceil(n / SQL_BATCH)`，任何输入规模都不会溢出
+        # 参数列表。
         if not emoji_ids:
             return []
         ids = []
@@ -140,15 +194,20 @@ class EmojiRepository:
                 continue
             seen.add(key)
             ids.append(emoji_id)
-        placeholders = ",".join("?" for _ in ids)
-        hashes = [
-            row[0] for row in self._conn.execute(
-                f"SELECT DISTINCT content_hash FROM emojis WHERE id IN ({placeholders})",
-                tuple(ids)).fetchall() if row[0]
-        ]
-        for content_hash in hashes:
+        hashes = set()
+        for chunk in id_batches(ids):
+            placeholders = _placeholders(len(chunk))
             for row in self._conn.execute(
-                    "SELECT id FROM emojis WHERE content_hash=?", (content_hash,)).fetchall():
+                    f"SELECT DISTINCT content_hash FROM emojis"
+                    f" WHERE id IN ({placeholders})", tuple(chunk)).fetchall():
+                if row[0]:
+                    hashes.add(row[0])
+        hash_list = sorted(hashes)
+        for chunk in id_batches(hash_list):
+            placeholders = _placeholders(len(chunk))
+            for row in self._conn.execute(
+                    f"SELECT id FROM emojis WHERE content_hash IN ({placeholders})",
+                    tuple(chunk)).fetchall():
                 key = str(row[0])
                 if key not in seen:
                     seen.add(key)
@@ -229,11 +288,18 @@ class EmojiRepository:
             "UPDATE emojis SET use_count = use_count + 1 WHERE id=?", (emoji_id,))
         self._commit()
 
-    def add_text_emoji(self, group_id, text_content):
+    def add_text_emoji(self, group_id, text_content, commit=True):
         # Returns the new row id, TEXT_DUPLICATE when the same text is already
         # in the group, or TEXT_REJECTED for a wrong group type or empty text.
+        #
+        # `commit=False` leaves the INSERT inside the caller's transaction; it is
+        # used by the 1.0.6 merge and by batch paste so a run of text stickers costs
+        # one commit instead of one fsync each.
         # 返回新行 id；同组已有相同文字时返回 TEXT_DUPLICATE；分组类型不符或文字为
         # 空时返回 TEXT_REJECTED。
+        #
+        # `commit=False` 让 INSERT 留在调用方的事务里；1.0.6 合并与批量粘贴使用它，使
+        # 一连串文字贴纸只付一次提交，而不是每条一次 fsync。
         group = self.get_group(group_id)
         if not group or group["type"] != schema.TYPE_TEXT:
             return TEXT_REJECTED
@@ -248,8 +314,48 @@ class EmojiRepository:
         self._conn.execute(
             "INSERT INTO emojis (group_id, text_content, original_name) VALUES (?,?,?)",
             (group_id, text, text_display_name(text)))
-        self._commit()
+        if commit:
+            self._commit()
         return self._conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    def add_text_emojis(self, group_id, text_contents):
+        # Batch text creation in ONE transaction. Returns (created, duplicates).
+        #
+        # The clipboard paste path used to call `add_text_emoji` per line, i.e. one
+        # INSERT and one fsync per line; pasting 200 lines meant 200 commits on the
+        # GUI thread.
+        # 在一个事务里批量创建文字贴纸。返回 (已创建, 重复)。
+        #
+        # 剪贴板粘贴路径过去逐行调用 `add_text_emoji`，即每行一次 INSERT 与一次 fsync；
+        # 粘贴 200 行意味着 GUI 线程上 200 次提交。
+        group = self.get_group(group_id)
+        if not group or group["type"] != schema.TYPE_TEXT:
+            return (0, 0)
+        created = 0
+        duplicates = 0
+        seen = set()
+        values = []
+        for raw in text_contents:
+            text = (raw or "").strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            values.append(text)
+        if not values:
+            return (0, 0)
+        known = {row[0] for row in self._conn.execute(
+            "SELECT text_content FROM emojis WHERE group_id=?", (group_id,))}
+        with self.transaction() as conn:
+            for text in values:
+                if text in known:
+                    duplicates += 1
+                    continue
+                conn.execute(
+                    "INSERT INTO emojis (group_id, text_content, original_name)"
+                    " VALUES (?,?,?)", (group_id, text, text_display_name(text)))
+                known.add(text)
+                created += 1
+        return (created, duplicates)
 
     def delete_emoji(self, emoji_id):
         # Delete the row and its file. Returns True when a row was removed, so
@@ -273,19 +379,28 @@ class EmojiRepository:
 
     def delete_emojis(self, emoji_ids):
         # Delete several rows in one transaction. Returns the number removed.
+        #
+        # Batched: a select-all delete can name tens of thousands of ids, which
+        # overflows SQLite's host-parameter limit if bound in one statement.
         # 在一个事务内删除多行。返回删除的行数。
+        #
+        # 分批：全选删除可能指名数万个 id，绑进单条语句会溢出 SQLite 的宿主参数上限。
         ids = [int(i) for i in emoji_ids]
         if not ids:
             return 0
-        placeholders = ",".join("?" for _ in ids)
-        rows = self._conn.execute(
-            f"SELECT id, group_id, filename FROM emojis WHERE id IN ({placeholders})",
-            tuple(ids)).fetchall()
+        rows = []
+        for chunk in id_batches(ids):
+            placeholders = _placeholders(len(chunk))
+            rows.extend(self._conn.execute(
+                f"SELECT id, group_id, filename FROM emojis WHERE id IN ({placeholders})",
+                tuple(chunk)).fetchall())
         if not rows:
             return 0
         with self.transaction() as conn:
-            conn.execute(
-                f"DELETE FROM emojis WHERE id IN ({placeholders})", tuple(ids))
+            for chunk in id_batches(ids):
+                placeholders = _placeholders(len(chunk))
+                conn.execute(
+                    f"DELETE FROM emojis WHERE id IN ({placeholders})", tuple(chunk))
         for row in rows:
             if not row["filename"]:
                 continue
@@ -351,6 +466,78 @@ class EmojiRepository:
             self.compact_text_columns(target_group_id)
         return True
 
+    def move_emojis(self, emoji_ids, target_group_id):
+        # Move many cards in ONE transaction. Calling `move_emoji` per row did two
+        # queries, a file move and a commit each time, and for text targets it ran
+        # `compact_text_columns` after every row - an O(N^2) operation for select-all.
+        # 在一个事务里移动多张卡片。逐行调用 `move_emoji` 每次都会做两次查询、一次文件
+        # 移动和一次提交，而文字目标还会每行执行一次 `compact_text_columns`——全选移动
+        # 因此是 O(N^2)。
+        ids = [int(i) for i in emoji_ids]
+        if not ids:
+            return 0
+        target = self.get_group(target_group_id)
+        if not target:
+            return 0
+        target_is_text = target["type"] == schema.TYPE_TEXT
+        target_dir = os.path.join(self._emojis_dir, target["name"])
+        moved_files = []
+        moved = 0
+        try:
+            with self.transaction() as conn:
+                for emoji_id in ids:
+                    emoji = self.get_emoji(emoji_id)
+                    if not emoji:
+                        continue
+                    if emoji["text_content"] and not target_is_text:
+                        continue
+                    if emoji["filename"] and target_is_text:
+                        continue
+                    new_filename = emoji["filename"]
+                    if emoji["filename"]:
+                        source_group = self.get_group(emoji["group_id"])
+                        if not source_group:
+                            continue
+                        source_path = os.path.join(
+                            self._emojis_dir, source_group["name"],
+                            emoji["filename"])
+                        os.makedirs(target_dir, exist_ok=True)
+                        target_path = file_ops.unique_path(
+                            target_dir, emoji["filename"])
+                        if os.path.isfile(source_path):
+                            try:
+                                import shutil
+
+                                shutil.move(source_path, target_path)
+                            except OSError as exc:
+                                log.warning(
+                                    "move_emojis: cannot move %s -> %s (%s)",
+                                    source_path, target_path, exc)
+                                self._last_move_error = "locked"
+                                continue
+                            moved_files.append((source_path, target_path))
+                        new_filename = os.path.basename(target_path)
+                    conn.execute(
+                        "UPDATE emojis SET group_id=?, filename=?, col_index=0,"
+                        " sort_order=0, user_sorted=0 WHERE id=?",
+                        (target_group_id, new_filename, emoji_id))
+                    moved += 1
+        except BaseException:
+            # The database rolled back; put the files back as well, or rows and
+            # files disagree even though the transaction "failed cleanly".
+            # 数据库已回滚；把文件也放回去，否则即使事务"干净地失败"，行与文件也会不一致。
+            for source_path, target_path in reversed(moved_files):
+                try:
+                    import shutil
+
+                    shutil.move(target_path, source_path)
+                except OSError:
+                    log.exception("move_emojis: cannot restore %s", target_path)
+            raise
+        if target_is_text and moved:
+            self.compact_text_columns(target_group_id)
+        return moved
+
     # ---- bulk conversions / 批量转换 ------------------------------------
 
     def replace_file(self, emoji_id, new_filename, content_hash, src_hash):
@@ -364,14 +551,20 @@ class EmojiRepository:
     def delete_emoji_rows(self, emoji_ids):
         # Drop rows without touching their files /
         # 只删除行，不碰其文件
+        #
+        # Batched for the same host-parameter reason as `delete_emojis`.
+        # 与 `delete_emojis` 相同的宿主参数原因而分批。
         ids = [int(i) for i in emoji_ids]
         if not ids:
             return 0
-        placeholders = ",".join("?" for _ in ids)
+        removed = 0
         with self.transaction() as conn:
-            cursor = conn.execute(
-                f"DELETE FROM emojis WHERE id IN ({placeholders})", tuple(ids))
-        return cursor.rowcount
+            for chunk in id_batches(ids):
+                placeholders = _placeholders(len(chunk))
+                cursor = conn.execute(
+                    f"DELETE FROM emojis WHERE id IN ({placeholders})", tuple(chunk))
+                removed += cursor.rowcount
+        return removed
 
 
 __all__ = [

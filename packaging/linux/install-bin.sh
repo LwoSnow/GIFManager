@@ -47,7 +47,7 @@ if [ -z "$PREFIX" ]; then
   if [ "$MODE" = "system" ]; then
     PREFIX="/usr/local"
   else
-    PREFIX="${XDG_DATA_HOME:-$HOME/.local}"
+    PREFIX="$HOME/.local"
   fi
 fi
 

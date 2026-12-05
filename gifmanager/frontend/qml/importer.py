@@ -71,8 +71,31 @@ log = logging.getLogger("GIFManager")
 
 # Files per chunk. Small enough that the interface stays responsive on a slow disk,
 # large enough that the per-chunk overhead is not the dominant cost.
-# 每块的文件数。小到在慢速磁盘上界面仍可响应，大到每块开销不占主导。
+# 每块的文件数。小到在慢速磁盘上界面仍响应，大到每块开销不占主导。
 CHUNK_SIZE = 4
+
+# Above this many files the import switches to the store's BATCH path, which decodes
+# and converts in a worker pool and writes in one transaction. The per-file path is
+# kept for small imports because it can say WHICH file failed; the batch path trades
+# that for not converting hundreds of files one at a time on the GUI thread.
+# 文件数超过此值时改用存储层的"批处理"路径：在工作线程池里解码/转换，并在一个事务里写入。
+# 小导入保留逐文件路径，因为它能说明"哪个文件"失败；批处理用这一点换取"不再在 GUI 线程上
+# 逐个转换几百个文件"。
+BATCH_MIN_FILES = 12
+# Files per batch CALL. Deliberately smaller than the threshold: the call blocks the
+# GUI thread until every file in it has been converted, so a batch of 12 slow videos
+# would freeze the window for the slowest one. Six keeps the parallel win (the store
+# converts a batch across its worker pool) while bounding the freeze to a few files.
+# 每次批量"调用"的文件数。刻意小于阈值：该调用会阻塞 GUI 线程直到其中每个文件都转换
+# 完成，因此 12 个慢文件的批次会让窗口冻结到最慢那个结束。6 既保住并行收益（存储层在
+# 工作线程池里转换一批），又把冻结限制在几个文件之内。
+BATCH_SIZE = 6
+# Per-batch cap on recorded failures. A batch of six can produce at most six, but the
+# constant documents the contract and keeps the report small if a caller ever raises
+# the batch size.
+# 每批记录失败数的上限。一批六个最多产生六条，但该常量写明契约，并在调用方提高批大小时
+# 让报告保持精简。
+MAX_BATCH_ERRORS = 20
 
 # The interval between chunks, in milliseconds. Zero would starve the event loop's
 # other timers on a fast import; a whole frame keeps painting smooth.
@@ -163,15 +186,21 @@ class ImportReport:
     # The outcome of one import, as plain data so every front-end can render it.
     # 一次导入的结果，作为纯数据使每个前端都能渲染。
     __slots__ = ("imported", "skipped", "rejected", "cancelled", "group_name",
-                 "errors")
+                 "group_id", "errors")
 
     def __init__(self, imported=0, skipped=0, rejected=0, cancelled=False,
-                 group_name="", errors=None):
+                 group_name="", group_id=-1, errors=None):
         self.imported = int(imported)
         self.skipped = int(skipped)
         self.rejected = int(rejected)
         self.cancelled = bool(cancelled)
         self.group_name = group_name
+        # Which group received the files. Carried so the caller can put the new
+        # cards at the top of THAT group; without it the bridge had no way to
+        # order a batch it did not itself run.
+        # 文件进入了哪个分组。携带它是为了让调用方能把新卡放到"那个"分组的顶部；
+        # 没有它，桥无法为一个并非自己执行的批次排序。
+        self.group_id = int(group_id)
         self.errors = list(errors or ())
 
     @property
@@ -186,6 +215,7 @@ class ImportReport:
             "total": self.total,
             "cancelled": self.cancelled,
             "groupName": self.group_name,
+            "groupId": self.group_id,
             "errors": self.errors,
         }
 
@@ -223,6 +253,19 @@ class ImportService(QObject):
         self._report = None
         self._group_id = -1
         self._auto_convert = True
+        # True when this import uses the store's parallel batch API; see
+        # `BATCH_MIN_FILES`.
+        # 本次导入是否使用存储层的并行批量 API；见 `BATCH_MIN_FILES`。
+        self._batch = False
+        # group_id -> the group's "already imported" hash set, read ONCE per
+        # import and updated in place. `import_emoji` used to re-read every row
+        # of the group per file, so importing into a large group was quadratic
+        # in the group size for no gain; the store's own duplicate check still
+        # runs against the database afterwards.
+        # 分组"已导入哈希集合"，每次导入只读取一次并原地更新。`import_emoji` 过去对
+        # 每个文件都重读该分组的每一行，因此向大分组导入会在组大小上呈平方级而毫无收益；
+        # 存储层自身的查重随后仍会对照数据库执行。
+        self._known_hashes = None
         self._timer = QTimer(self)
         self._timer.setInterval(CHUNK_INTERVAL_MS)
         self._timer.timeout.connect(self._process_chunk)
@@ -282,14 +325,25 @@ class ImportService(QObject):
 
         importable, rejected = split_importable(collected)
         self._report = ImportReport(rejected=len(rejected),
-                                    group_name=group["name"])
+                                    group_name=group["name"],
+                                    group_id=int(group_id))
         self._queue = deque(importable)
         self._total = len(importable) + len(rejected)
         self._done = len(rejected)
         self._group_id = int(group_id)
         self._auto_convert = bool(auto_convert)
+        # One read of the group's known hashes for the whole batch; see the
+        # attribute's comment.
+        # 整批只读一次该分组的已知哈希；见该属性的注释。
+        try:
+            self._known_hashes = self._backend.store.known_hashes(self._group_id)
+        except Exception:
+            self._known_hashes = None
         self._cancel = False
         self._running = True
+        # The batch path is chosen per import, from the file count. See the constant.
+        # 批处理路径按每次导入的文件数选择。见常量说明。
+        self._batch = len(importable) >= BATCH_MIN_FILES
         self.progressChanged.emit()
 
         if not self._queue:
@@ -333,6 +387,9 @@ class ImportService(QObject):
             self._report.cancelled = True
             self._finish()
             return
+        if self._batch:
+            self._process_batch_chunk()
+            return
 
         imported_this_chunk = 0
         for _ in range(CHUNK_SIZE):
@@ -341,7 +398,8 @@ class ImportService(QObject):
             path = self._queue.popleft()
             try:
                 result = self._backend.store.import_emoji(
-                    self._group_id, path, auto_convert=self._auto_convert)
+                    self._group_id, path, auto_convert=self._auto_convert,
+                    known=self._known_hashes)
             except Exception as exc:
                 # One bad file must not abort the batch: the remaining files are
                 # still worth importing, and the error belongs in the report.
@@ -362,6 +420,68 @@ class ImportService(QObject):
         if imported_this_chunk:
             self.chunkImported.emit(imported_this_chunk)
 
+        if not self._queue:
+            self._finish()
+
+    def _process_batch_chunk(self):
+        # Convert and insert up to `BATCH_SIZE` files through the store's batch API.
+        #
+        # The conversion runs in the store's worker pool, so the GUI thread only pays
+        # the (cheap) transaction and the copy that follows it. The batch reports
+        # per-file failures AND checks cancellation before each conversion, so this
+        # path now has the same "which file failed" and "stop now" behaviour as the
+        # per-file path - it is faster, not blinder.
+        # 经存储层的批量 API 转换并插入最多 `BATCH_SIZE` 个文件。
+        #
+        # 转换在存储层的工作线程池里运行，因此 GUI 线程只付（廉价的）事务与随后的复制。
+        # 批次会报告逐文件失败，并在每次转换"之前"检查取消，因此这条路径现在与逐文件路径
+        # 具有相同的"哪个文件失败"与"立即停止"行为——它只是更快，而不是更盲目。
+        batch = []
+        while self._queue and len(batch) < BATCH_SIZE:
+            batch.append(self._queue.popleft())
+        if not batch:
+            self._finish()
+            return
+        imported = duplicated = 0
+        failures = []
+        # Explicit worker count: `import_emojis_batch(workers=None)` runs the
+        # conversion SERIALLY on the calling (GUI) thread, which is what the batch
+        # path's own comments promise it does not do. Measured: a 60-frame 800x800
+        # GIF takes ~1.9 s to downscale, so a serial batch of six could freeze the
+        # window for ten seconds.
+        # 显式的线程数：`import_emojis_batch(workers=None)` 会在调用线程（GUI 线程）上
+        # "串行"转换，而本路径自己的注释恰恰承诺它不会这样。实测：一个 60 帧 800x800 的
+        # GIF 降采样约 1.9 秒，串行的一批六个可以把窗口冻住十秒。
+        workers = max(2, min(8, os.cpu_count() or 2))
+        try:
+            imported, duplicated = self._backend.store.import_emojis_batch(
+                self._group_id, batch, workers=workers,
+                auto_convert=self._auto_convert,
+                cancel=lambda: self._cancel, failures=failures)
+        except Exception:
+            log.exception("import: the batch of %d file(s) failed", len(batch))
+            self._report.errors.append(f"batch of {len(batch)}: failed")
+        for path, message in failures[:MAX_BATCH_ERRORS]:
+            self._report.errors.append(
+                f"{os.path.basename(path)}: {message}")
+        imported = max(0, int(imported))
+        duplicated = max(0, int(duplicated))
+        self._report.imported += imported
+        self._report.skipped += duplicated
+        self._report.rejected += max(0, len(batch) - imported - duplicated)
+        self._done = min(self._total, self._done + len(batch))
+        self.progressChanged.emit()
+        if imported:
+            self.chunkImported.emit(imported)
+        if self._cancel:
+            # Cancellation is checked by each batch worker BEFORE it converts, so the
+            # call returns quickly; the report then says how far it got instead of
+            # finishing the queue in the background.
+            # 每个批次 worker 在转换"之前"检查取消，因此调用会快速返回；报告随后说明已完成
+            # 多少，而不是在后台把队列做完。
+            self._report.cancelled = True
+            self._finish()
+            return
         if not self._queue:
             self._finish()
 

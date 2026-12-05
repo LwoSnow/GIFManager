@@ -21,6 +21,11 @@ import sys
 # 覆盖数据目录的环境变量。便于便携安装、测试，以及并行运行多套配置。
 DATA_DIR_ENV = "GIFMANAGER_DATA_DIR"
 
+# Environment variable that overrides the LOG directory. Separate from the data
+# override because logs deliberately do not live under the data directory.
+# 覆盖"日志"目录的环境变量。与数据覆盖分开，因为日志刻意不放在数据目录下。
+LOG_DIR_ENV = "GIFMANAGER_LOG_DIR"
+
 # Cached platform path functions, keyed by function name. Cached because
 # `data_dir()` and `logs_dir()` are called on hot paths and resolving the
 # backend module on every call would add import machinery to a path lookup.
@@ -151,6 +156,14 @@ def resources_dir():
         candidates.append(os.path.join(exe_dir, "resources"))
     root = project_root()
     candidates.append(os.path.join(root, "resources"))
+    # A wheel/`pip install .` installs the resources as DATA under `share/gifmanager`
+    # (see `[tool.setuptools.data-files]`): there is no `resources/` next to the package
+    # there, so without this candidate an installed copy cannot find its translations, its
+    # fonts, or the update public key - the window loads but every label is a raw key.
+    # wheel/`pip install .` 会把资源作为"数据"安装到 `share/gifmanager`（见
+    # `[tool.setuptools.data-files]`）：那里包旁边并没有 `resources/`，因此缺少这个候选时，
+    # 安装后的副本找不到翻译、字体与更新公钥——窗口能加载，但每个标签都是原始键名。
+    candidates.append(os.path.join(sys.prefix, "share", "gifmanager"))
     for candidate in candidates:
         if os.path.isdir(candidate):
             return candidate
@@ -241,6 +254,20 @@ def database_path(base=None):
 # 分别回答 `%LOCALAPPDATA%`、`~/Library/Logs` 或 `$XDG_CACHE_HOME`。数据目录与
 # 系统临时目录保留为兜底，使日志永远不会成为程序启动失败的原因。
 def logs_dir():
+    override = os.environ.get(LOG_DIR_ENV)
+    if override:
+        # An explicit log directory, for tests and probes: with only `GIFMANAGER_DATA_DIR`
+        # redirected, every probe still wrote into the REAL per-user log directory (and
+        # `logging_setup.clear_logs()` could delete a user's logs). Logs stay separate from
+        # data by design, so they need their own override.
+        # 显式日志目录，供测试与探针使用：只重定向 `GIFMANAGER_DATA_DIR` 时，每次探针仍会写进
+        # "真实"的按用户日志目录（而 `logging_setup.clear_logs()` 可能删掉用户的日志）。日志
+        # 按设计仍与数据分离，因此它们需要自己的覆盖变量。
+        try:
+            os.makedirs(override, exist_ok=True)
+            return os.path.abspath(override)
+        except OSError:
+            pass
     candidates = [platform_path("user_log_dir")]
     candidates.append(os.path.join(data_dir(), "logs"))
 
@@ -260,6 +287,7 @@ def logs_dir():
 
 __all__ = [
     "DATA_DIR_ENV",
+    "LOG_DIR_ENV",
     "RESOLVED_NAMES",
     "data_dir",
     "database_path",

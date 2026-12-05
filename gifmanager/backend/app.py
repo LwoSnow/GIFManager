@@ -504,10 +504,16 @@ class Backend:
                 return described
         return {}
 
-    def merge_legacy_library(self, directory):
+    def merge_legacy_library(self, directory, progress=None):
         # Merge one legacy library into this one and report what happened.
+        #
+        # `progress(done, total)` is forwarded to the row-level merge, so a large
+        # merge can keep the window painting instead of reporting "not responding".
         # 把一个旧素材库合并进本库，并报告结果。
-        summary = legacy_library.merge_into(self.store, directory)
+        #
+        # `progress(done, total)` 转发给行级的合并过程，使大合并能让窗口继续绘制，而不是报告
+        # "未响应"。
+        summary = legacy_library.merge_into(self.store, directory, progress=progress)
         log.info("backend: merged the legacy library at %s "
                  "(groups %s, images %s, texts %s, duplicates %s, missing %s, failed %s)",
                  directory, summary["groups"], summary["stickers"], summary["texts"],

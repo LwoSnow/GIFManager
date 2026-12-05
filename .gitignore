@@ -34,6 +34,10 @@ tests/output/
 htmlcov/
 .pytest_cache/
 
+# Downloaded CI logs (not the application's per-user log directory) /
+# 下载到检出目录的 CI 日志（不是应用的按用户日志目录）
+/logs/
+
 # NOTA BENE: the DATA directory, the log directory and the settings file are
 # deliberately NOT listed here. They live in the per-user application data
 # directory (see `core.paths`), not in the tree, so a stray `data/` in a working
@@ -83,3 +87,22 @@ Desktop.ini
 
 # CI build logs dropped here for inspection / 放进来查看的 CI 构建日志
 gitwork/
+
+# Update signing private key: belongs in the release secret store.
+# 更新签名私钥：应放在发布系统的密钥库，绝不提交。
+packaging/update_signing_key.private.pem
+
+# Linux test environment created beside the Windows .venv / 在 Windows .venv 旁创建的 Linux 测试环境
+.venv-linux/
+
+# Test outputs written into the working directory by the pixel/real-GIF smoke checks.
+# 像素/真 GIF 冒烟检查写入工作目录的测试产物。
+anim_frame_a.png
+anim_frame_b.png
+real_a.png
+real_b.png
+
+# Wheel build output used by tools/check_wheel_contents.py
+# wheel 构建产物，供 tools/check_wheel_contents.py 使用
+dist-wheel/
+

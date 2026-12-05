@@ -71,10 +71,19 @@ Item {
     // the store needs a column count, and the page is the only place that knows the
     // cell width and margins. Duplicating the formula in Python would let the two
     // drift, and a tidy that packs one column too many clips the last one.
+    //
+    // Named `gridColumnCount` rather than `gridColumns`: a function and a property
+    // cannot share a name in QML - the property shadowed the function, so the only
+    // caller (`rearrangeGroup(gridColumns())`) threw `TypeError: ... is not a
+    // function` and "tidy" silently did nothing.
     // 图片网格当前显示多少列。供"一键整理"使用：存储层需要列数，而页面是唯一知道单元格
     // 宽度与边距的地方。在 Python 里再复制一套公式会让两者漂移，而多排一列的整理会裁掉
     // 最后一列。
-    function gridColumns() {
+    //
+    // 命名为 `gridColumnCount` 而不是 `gridColumns`：QML 里函数与属性不能同名——属性会遮蔽
+    // 函数，于是唯一的调用点（`rearrangeGroup(gridColumns())`）抛出
+    // `TypeError: ... is not a function`，"一键整理"静默失效。
+    function gridColumnCount() {
         var cell = grid.cellWidth
         if (!(cell > 0))
             return 1
@@ -393,6 +402,71 @@ Item {
     // instead of the vertical one.
     // 当待定的插入位于卡片"上/下"边缘时为真，此时画横条而不是竖条。
     property bool dropVertical: false
+    // A page-level INSERT GUIDE: one bar at the boundary the drop would use,
+    // drawn OUTSIDE the delegate so it cannot be clipped by a cell, hidden behind
+    // a neighbour, or left behind by a recycled delegate. The old per-card bars
+    // were reported as unstable, and they genuinely are: they live inside a
+    // delegate whose x/y/z changes while the view scrolls.
+    //
+    // The same overlay serves the grid and the masonry. For the grid the cell is
+    // arithmetic; for the masonry the target CARD is looked up by model row and
+    // mapped into page coordinates, because its column and height are data-driven.
+    // 页面级"插入引导条"：在放置将使用的边界画一条，位于委托"之外"，因此不会被单元格裁剪、
+    // 不会被邻居盖住，也不会被回收的委托遗留下来。旧的卡片内指示条被报告为不稳定，而且确实
+    // 如此：它们位于滚动时 x/y/z 会变化的委托内部。
+    //
+    // 同一个覆盖层同时服务网格与瀑布流。网格用单元格算术；瀑布流按模型行找到目标"卡片"并映射
+    // 到页面坐标，因为它的列与高度由数据决定。
+    readonly property bool insertGuideVisible: {
+        if (page.dragStickerId < 0 || page.dropMode !== "insert"
+                || page.dropIndex < 0 || !page.app)
+            return false
+        if (page.dropIndex >= page.app.stickers.count)
+            return false
+        if (page.isTextGroup && !page.guideCard)
+            return false
+        var target = page.app.stickers.row(page.dropIndex)
+        return !!target && target.id !== undefined
+                && target.id !== page.dragStickerId
+    }
+    function masonryCardForRow(row) {
+        if (!page.isTextGroup || row < 0)
+            return null
+        for (var c = 0; c < masonryRow.children.length; c++) {
+            var column = masonryRow.children[c]
+            if (!column || !column.children)
+                continue
+            for (var i = 0; i < column.children.length; i++) {
+                var child = column.children[i]
+                if (child && child.modelRow === row)
+                    return child
+            }
+        }
+        return null
+    }
+    readonly property var guideCard: page.masonryCardForRow(page.dropIndex)
+    readonly property point guideCardOrigin: page.guideCard
+        ? page.guideCard.mapToItem(page, 0, 0) : Qt.point(0, 0)
+    // The grid lives inside a ScrollView, so `grid.x/y` are in the ScrollView's
+    // content space, not the page's. Mapping the origin once keeps the overlay
+    // aligned after any layout change.
+    // 网格位于 ScrollView 内，因此 `grid.x/y` 属于 ScrollView 内容空间而非页面空间。把原点
+    // 映射一次，是覆盖层在任何布局变化后仍对齐的原因。
+    readonly property point gridOrigin: grid.mapToItem(page, 0, 0)
+    readonly property int guideColumn: Math.max(
+        0, page.dropIndex % Math.max(1, page.gridColumns))
+    readonly property int guideRow: Math.floor(
+        Math.max(0, page.dropIndex) / Math.max(1, page.gridColumns))
+    readonly property real guideLeft: page.isTextGroup
+        ? page.guideCardOrigin.x
+        : page.gridOrigin.x + page.guideColumn * grid.cellWidth - grid.contentX
+    readonly property real guideTop: page.isTextGroup
+        ? page.guideCardOrigin.y
+        : page.gridOrigin.y + page.guideRow * grid.cellHeight - grid.contentY
+    readonly property real guideWidth: page.isTextGroup
+        ? (page.guideCard ? page.guideCard.width : 0) : grid.cellWidth
+    readonly property real guideHeight: page.isTextGroup
+        ? (page.guideCard ? page.guideCard.height : 0) : grid.cellHeight
     // The dragged card's size, so the in-scene ghost can be scaled like the card it left.
     // 被拖卡片的尺寸，使场景内的"幽灵"能像它离开的那张卡片一样缩放。
     property real dragCardWidth: 96
@@ -400,6 +474,18 @@ Item {
     // The picture to draw in the ghost, taken from the card that started the drag.
     // 幽灵要绘制的图片，取自开始拖拽的那张卡片。
     property string dragPreviewUrl: ""
+    // The payload the floating card needs beyond a still preview: the original
+    // file URL (so an animated GIF keeps playing), and the text for a text card.
+    // 悬浮卡片除静态预览外还需要的东西：原始文件 URL（使动画 GIF 继续播放），以及
+    // 文字卡片的内容。
+    property string dragMediaUrl: ""
+    property bool dragIsText: false
+    property string dragText: ""
+    property bool dragAnimated: false
+    // The sticker's own width/height ratio, so the ghost is not a square card with
+    // white bands above and below a wide GIF.
+    // 贴纸自身的宽高比，使悬浮卡片不会变成上下带白边的方形卡。
+    property real dragAspect: 1.0
     // Where the ghost draws, in this page's coordinates, taken from the last scene position the drag
     // reported (the heartbeat keeps this alive while the pointer is still).
     // "幽灵"在本页面坐标系中的位置，取自拖拽最后报告的场景坐标（心跳在指针静止时保持它存活）。
@@ -416,6 +502,55 @@ Item {
     // 拖拽最后报告的位置，供下面的心跳在指针静止时继续发送。
     property real dragSceneX: 0
     property real dragSceneY: 0
+    // Guards the hand-off to a native file drag so a queued move event cannot
+    // start a second QDrag while the first one is still inside its nested loop.
+    // 保护向原生文件拖拽的交接，防止排队中的移动事件在第一次 QDrag 仍处于嵌套循环时
+    // 启动第二次拖拽。
+    property bool externalDragInProgress: false
+    // Last sticker handed to a native file drag, -1 when none. Kept as a real
+    // property (not just a local) so the hand-off is testable and a status line
+    // can report it later.
+    // 最近交给原生文件拖拽的贴纸，未发生为 -1。保留为真实属性（而非局部变量），使交接
+    // 可测试，也便于以后在状态栏提示。
+    property int externalDragRequestedId: -1
+
+    function maybeStartExternalDrag(sceneX, sceneY) {
+        // A reorder drag that leaves the window becomes a NATIVE file drag: that
+        // is the only mechanism that can carry a file into another application.
+        // A QML floating window can follow the cursor, but dropping it onto a chat
+        // window transfers nothing - the chat never sees a drag-and-drop payload.
+        // The OS drag image replaces the in-scene ghost at the boundary, and the
+        // guard keeps the hand-off to exactly one QDrag.
+        // 离开窗口的重排拖拽会变成"原生文件拖拽"：这是能把文件送进其他应用的唯一机制。
+        // QML 悬浮窗能跟随光标，但把它放到聊天窗口上不会传递任何数据——聊天窗口根本收不到
+        // 拖放载荷。到边界时由系统拖拽图像接替场景内的幽灵，guard 保证只启动一次 QDrag。
+        if (page.dragStickerId < 0 || page.externalDragInProgress)
+            return false
+        var scene = page.Window.window ? page.Window.window.contentItem : null
+        if (!scene)
+            return false
+        // 16 px of tolerance: leaving by a pixel is almost always an accidental
+        // overshoot while reordering near the edge, not a deliberate drag-out.
+        // 16px 容差：只越界一像素几乎总是贴边重排时的误触，而不是有意的拖出。
+        var margin = 16
+        if (sceneX >= -margin && sceneY >= -margin
+                && sceneX <= scene.width + margin
+                && sceneY <= scene.height + margin)
+            return false
+        var stickerId = page.dragStickerId
+        page.externalDragInProgress = true
+        page.externalDragRequestedId = stickerId
+        // Hide the in-scene ghost before the nested loop: the native drag image
+        // takes over, and two previews at once read as a stuck card.
+        // 在进入嵌套循环前隐藏场景内的幽灵：原生拖拽图像接管，同时出现两个预览会读作
+        // "卡片卡住了"。
+        page.dragStickerId = -1
+        page.dropIndex = -1
+        page.dropMode = "insert"
+        var started = page.app ? page.app.startFileDrag(stickerId) : false
+        page.externalDragInProgress = false
+        return started
+    }
 
     function updateDropTarget(sceneX, sceneY) {
         if (page.dragStickerId < 0)
@@ -428,6 +563,33 @@ Item {
             page._hitTestGrid(sceneX, sceneY)
     }
 
+    function updateDragMove(sceneX, sceneY) {
+        // A move is the only event that may hand the gesture to the OS: by the
+        // time `dragEnded` runs, the button is already up and `QDrag` would have
+        // nothing to grab.
+        // 只有移动事件可以把手势交给系统：等到 `dragEnded` 时按钮已经抬起，
+        // `QDrag` 没有可抓取的东西。
+        if (page.dragStickerId < 0)
+            return
+        if (page.maybeStartExternalDrag(sceneX, sceneY))
+            return
+        page.updateDropTarget(sceneX, sceneY)
+    }
+
+    function abortDrag() {
+        // A drag whose card was destroyed (model reload, group/filter switch) never
+        // receives `dragEnded`; without this the floating preview and the drop marker
+        // stayed frozen on screen forever, and no later click cleared them.
+        // 卡片被销毁（模型重载、切换分组/筛选）的拖拽永远收不到 `dragEnded`；没有这里，
+        // 浮动预览与放置指示会永久冻结在屏幕上，之后任何点击都清不掉它们。
+        page.dragStickerId = -1
+        page.dropIndex = -1
+        page.dropMode = "insert"
+        page.dropAfter = false
+        page.externalDragInProgress = false
+        page.externalDragRequestedId = -1
+    }
+
     function finishDrag() {
         if (page.dragStickerId >= 0 && page.dropIndex >= 0
                 && page.app && page.dropIndex < page.app.stickers.count) {
@@ -438,15 +600,25 @@ Item {
                 // row-major, so a reorder is only well-defined once the store knows how the
                 // visual order is
                 // folded into columns. See `Bridge._reorder_sticker`.
+                //
+                // In a TEXT group that count is the MASONRY's, not the image grid's. Using
+                // `gridColumns` here rewrote a 3-column masonry as 6 columns (the hidden
+                // GridView still reports the image-grid geometry): the layout was persisted
+                // broken, cards overflowed and could not be scrolled to horizontally.
                 // 请求里带上"列数"：存储是列主序而网格是行主序，因此只有在存储层知道视觉顺序如何折进列之后，
                 // 重排才是良定义的。见 `Bridge._reorder_sticker`。
+                //
+                // 文字分组里那个列数是"瀑布流"的列数，不是图片网格的列数。在此用 `gridColumns` 会把
+                // 3 列的瀑布流重写成 6 列（隐藏的 GridView 仍然报告图片网格的几何）：排版被持久损坏，
+                // 卡片溢出且无法横向滚动到。
+                var columns = page.isTextGroup ? page.app.textColumnCount
+                                               : page.gridColumns
                 if (page.dropMode === "swap")
-                    page.app.swapSticker(page.dragStickerId, row.id, page.gridColumns)
+                    page.app.swapSticker(page.dragStickerId, row.id, columns)
                 else if (page.dropAfter)
-                    page.app.reorderStickerAfter(page.dragStickerId, row.id,
-                                                 page.gridColumns)
+                    page.app.reorderStickerAfter(page.dragStickerId, row.id, columns)
                 else
-                    page.app.reorderSticker(page.dragStickerId, row.id, page.gridColumns)
+                    page.app.reorderSticker(page.dragStickerId, row.id, columns)
             }
         }
         page.dragStickerId = -1
@@ -504,8 +676,19 @@ Item {
         var row = Math.floor(cy / grid.cellHeight)
         var withinX = cx - col * grid.cellWidth
         var withinY = cy - row * grid.cellHeight
-        if (withinX > grid.cellWidth - page.cardGap
-                || withinY > grid.cellHeight - page.cardGap)
+        // The clickable card is the BODY, not the whole cell: the cell also
+        // contains the inter-card gap and the name strip below the picture. The
+        // old test included both, so once the grid was full the only blank strip
+        // was the last `cardGap` pixels of each cell and the arrange menu was
+        // almost impossible to open. A point in the gap or on the name strip is
+        // "not on a card" for this gesture.
+        // 可点击的卡片是"卡片主体"，不是整个单元格：单元格还包含卡片间隙与图片下方的
+        // 名称条。旧判断把两者都算作卡片，于是网格铺满后每格只剩最后 `cardGap` 像素是
+        // 空白，整理菜单几乎无法呼出。对这一个手势而言，间隙与名称条都算"不在卡片上"。
+        var bodyWidth = grid.cellWidth - page.cardGap
+        var bodyHeight = page.app ? page.cardSize * page.app.cardScale
+                                 : page.cardSize
+        if (withinX >= bodyWidth || withinY >= bodyHeight)
             return false
         return row * page.gridColumns + col < page.app.stickers.count
     }
@@ -768,6 +951,12 @@ Item {
         // BEFORE the models are replaced: read the offset while it is still real.
         // 在模型被替换"之前"读取偏移，此时它还是真实的。
         function onLibraryAboutToChange() {
+            // A model reload destroys the delegate that owns the in-flight drag, so its
+            // `dragEnded` never arrives. Reset the page's drag state FIRST, even when a
+            // scroll restore is already pending for this reload.
+            // 模型重载会销毁持有进行中拖拽的委托，因此它永远收不到 `dragEnded`。先重置页面的
+            // 拖拽状态，即使本次重载已经有待恢复的滚动位置也一样。
+            page.abortDrag()
             if (page.pendingScrollY >= 0)
                 return
             var view = page.isTextGroup ? masonry : grid
@@ -783,9 +972,11 @@ Item {
             if (page.pendingScrollY < 0)
                 return
             var view = page.isTextGroup ? masonry : grid
-            var maxY = Math.max(0, view.contentHeight - view.height)
+            var minY = -view.topMargin
+            var maxY = Math.max(minY, view.contentHeight - view.height
+                                       + view.bottomMargin)
             var maxX = Math.max(0, view.contentWidth - view.width)
-            view.contentY = Math.max(0, Math.min(page.pendingScrollY, maxY))
+            view.contentY = Math.max(minY, Math.min(page.pendingScrollY, maxY))
             view.contentX = Math.max(0, Math.min(page.pendingScrollX, maxX))
             page.pendingScrollY = -1
         }
@@ -908,7 +1099,16 @@ Item {
             WheelHandler {
                 acceptedModifiers: Qt.NoModifier
                 onWheel: function (event) {
-                    var max = Math.max(0, grid.contentHeight - grid.height)
+                    // The valid range STARTS at `-topMargin` (a GridView with margins rests
+                    // there, measured: contentY = -8 on launch), not at 0. Clamping to 0 made
+                    // the first upward notch move the content DOWN by 8 px, and the real top
+                    // and bottom margin were unreachable.
+                    // 有效区间的"起点"是 `-topMargin`（带边距的 GridView 就停在那里，实测启动即
+                    // contentY = -8），而不是 0。夹到 0 会让顶部向上滚一格时内容反而向下跳 8 像素，
+                    // 而真正的顶部与底部边距永远到不了。
+                    var min = -grid.topMargin
+                    var max = Math.max(min, grid.contentHeight - grid.height
+                                            + grid.bottomMargin)
                     // One notch travels `angleDelta * sensitivity`: the platform decides the
                     // impulse, the
                     // setting decides how far it carries. Guarded, because the page is
@@ -918,7 +1118,7 @@ Item {
                     // 求值时 `app` 可能尚未赋值。
                     var step = event.angleDelta.y
                                * (page.app ? page.app.scrollSensitivity : 1.0)
-                    var target = Math.max(0, Math.min(max, grid.contentY - step))
+                    var target = Math.max(min, Math.min(max, grid.contentY - step))
                     grid.cancelFlick()
                     gridScroll.stop()
                     gridScroll.to = target
@@ -1097,16 +1297,22 @@ Item {
                                  ? page.Window.window.contentItem : null
 
                     onActivated: function (id) { page.app.sendSticker(id) }
-                    onDragStarted: function (id, sx, sy) {
+                    onDragStarted: function (id, sx, sy, previewUrl) {
                         page.dragStickerId = id
                         page.dragSceneX = sx
                         page.dragSceneY = sy
                         page.dragCardWidth = cardSlot.width
                         page.dragCardHeight = cardSlot.height
-                        page.dragPreviewUrl = url
+                        page.dragPreviewUrl = previewUrl
+                        page.dragMediaUrl = cardSlot.source
+                        page.dragIsText = cardSlot.isText
+                        page.dragText = cardSlot.textContent
+                        page.dragAnimated = cardBody.animated
+                                || cardSlot.source.toLowerCase().endsWith(".gif")
+                        page.dragAspect = cardBody.mediaAspect
                     }
                     onDragMoved: function (id, sx, sy) {
-                        page.updateDropTarget(sx, sy)
+                        page.updateDragMove(sx, sy)
                     }
                     onDragEnded: function (id, sx, sy) {
                         // Recompute from the RELEASE point, not from whatever the last move
@@ -1118,6 +1324,10 @@ Item {
                         page.updateDropTarget(sx, sy)
                         page.finishDrag()
                     }
+                    // The card was destroyed (or its grab cancelled) before a release:
+                    // clear the drag state instead of freezing the preview.
+                    // 卡片在释放之前被销毁（或其抓取被取消）：清除拖拽状态，而不是把预览冻住。
+                    onDragAborted: function (id) { page.abortDrag() }
                     onExternalDragRequested: function (id) {
                         page.app.startFileDrag(id)
                     }
@@ -1184,45 +1394,6 @@ Item {
                     }
                 }
 
-                // The insert marker follows the EDGE the collision band picked: a vertical bar
-                // for a
-                // left/right edge, a horizontal bar for a top/bottom one. Drawing only the
-                // vertical bar is
-                // why an insert aimed at a row boundary looked like it had not registered.
-                // 插入标记跟随碰撞带选中的"那条边"：左右边画竖条，上下边画横条。只画竖条正是"对着行边界插入
-                // 却像没生效"的原因。
-                Rectangle {
-                    visible: page.dropMode === "insert"
-                             && page.dropIndex === cardSlot.modelRow
-                             && page.dragStickerId >= 0
-                             && page.dragStickerId !== cardSlot.stickerId
-                             && !page.dropVertical
-                    width: 3
-                    height: parent.height
-                    radius: 1
-                    color: theme.uiColors.foreground
-                    anchors.left: page.dropAfter ? undefined : parent.left
-                    anchors.leftMargin: page.dropAfter ? 0 : -page.cardGap / 2 - 1
-                    anchors.right: page.dropAfter ? parent.right : undefined
-                    anchors.rightMargin: page.dropAfter
-                                         ? -page.cardGap / 2 - 1 : 0
-                }
-
-                Rectangle {
-                    visible: page.dropMode === "insert"
-                             && page.dropIndex === cardSlot.modelRow
-                             && page.dragStickerId >= 0
-                             && page.dragStickerId !== cardSlot.stickerId
-                             && page.dropVertical
-                    width: parent.width
-                    height: 3
-                    radius: 1
-                    color: theme.uiColors.foreground
-                    anchors.top: page.dropAfter ? undefined : parent.top
-                    anchors.topMargin: page.dropAfter ? 0 : -page.cardGap / 2 - 1
-                    anchors.bottom: page.dropAfter ? parent.bottom : undefined
-                    anchors.bottomMargin: page.dropAfter ? -page.cardGap / 2 - 1 : 0
-                }
             }
 
             // Placeholder shown when the group is empty, so an empty group never
@@ -1257,6 +1428,7 @@ Item {
         // 每列模型是按存储层列号过滤贴纸模型的 Python 代理。
         Flickable {
             id: masonry
+            objectName: "textMasonry"
             visible: page.isTextGroup
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -1297,12 +1469,14 @@ Item {
             WheelHandler {
                 acceptedModifiers: Qt.NoModifier
                 onWheel: function (event) {
-                    var max = Math.max(0, masonry.contentHeight - masonry.height)
+                    var min = -masonry.topMargin
+                    var max = Math.max(min, masonry.contentHeight - masonry.height
+                                            + masonry.bottomMargin)
                     // Same scaling rule as the grid.
                     // 与网格相同的缩放规则。
                     var step = event.angleDelta.y
                                * (page.app ? page.app.scrollSensitivity : 1.0)
-                    var target = Math.max(0, Math.min(max, masonry.contentY - step))
+                    var target = Math.max(min, Math.min(max, masonry.contentY - step))
                     masonry.cancelFlick()
                     masonryScroll.stop()
                     masonryScroll.to = target
@@ -1360,9 +1534,50 @@ Item {
                                 width: page.app
                                        ? page.app.textColumnWidth(
                                            masonryColumn.index) : 220
-                                height: textCard.height
+                                // Text-card height is not known until the card is
+                                // instantiated, so offscreen slots use a cheap
+                                // line-count estimate; once the Loader materialises
+                                // the real height replaces it. The slot itself is
+                                // lightweight, which is what makes thousands of text
+                                // stickers affordable.
+                                // 文字卡高度要实例化后才知道，因此屏幕外的槽位用便宜的
+                                // 行数估算；Loader 具体化后由真实高度替换。槽位本身很轻，
+                                // 这才使数千张文字贴纸可承受。
+                                readonly property int estimatedHeight: {
+                                    var text = textSlot.textContent || ""
+                                    var width = Math.max(1, textSlot.width)
+                                    var perLine = Math.max(4, Math.floor(width / 16))
+                                    var lines = 0
+                                    var parts = text.split("\n")
+                                    for (var i = 0; i < parts.length; i++)
+                                        lines += Math.max(1, Math.ceil(
+                                            parts[i].length / perLine))
+                                    return Math.min(320, 24 + lines * 20)
+                                }
+                                height: textLoader.item
+                                        ? textLoader.item.height : estimatedHeight
 
-                                StickerCard {
+                                Loader {
+                                    id: textLoader
+                                    anchors.fill: parent
+                                    asynchronous: true
+                                    // Instantiate only the cards near the viewport.
+                                    // 240 px of margin keeps a fast scroll from
+                                    // flashing blank cards.
+                                    // 只实例化视口附近的卡片。240px 余量避免快速滚动时
+                                    // 闪出空白卡。
+                                    active: {
+                                        var top = masonryRow.y
+                                                  + masonryColumn.y + textSlot.y
+                                        var viewport = masonry.contentY
+                                        var buffer = 240
+                                        return top + textSlot.height
+                                                   >= viewport - buffer
+                                               && top <= viewport + masonry.height
+                                                          + buffer
+                                    }
+                                    sourceComponent: Component {
+                                        StickerCard {
                                     id: textCard
                                     anchors.top: parent.top
                                     anchors.horizontalCenter: parent.horizontalCenter
@@ -1391,16 +1606,22 @@ Item {
                                     onActivated: function (id) {
                                         page.app.sendSticker(id)
                                     }
-                                    onDragStarted: function (id, sx, sy) {
+                                    onDragStarted: function (id, sx, sy, previewUrl) {
                                         page.dragStickerId = id
                                         page.dragSceneX = sx
                                         page.dragSceneY = sy
                                         page.dragCardWidth = textSlot.width
                                         page.dragCardHeight = textSlot.height
-                                        page.dragPreviewUrl = url
+                                        page.dragPreviewUrl = previewUrl
+                                        page.dragMediaUrl = textSlot.source
+                                        page.dragIsText = textSlot.isText
+                                        page.dragText = textSlot.textContent
+                                        page.dragAnimated = textCard.animated
+                                                || textSlot.source.toLowerCase().endsWith(".gif")
+                                        page.dragAspect = 1.0
                                     }
                                     onDragMoved: function (id, sx, sy) {
-                                        page.updateDropTarget(sx, sy)
+                                        page.updateDragMove(sx, sy)
                                     }
                                     onDragEnded: function (id, sx, sy) {
                                         // Recompute from the RELEASE point, not from whatever
@@ -1413,6 +1634,10 @@ Item {
                                         page.updateDropTarget(sx, sy)
                                         page.finishDrag()
                                     }
+                                    // See the grid delegate: a destroyed delegate must not
+                                    // leave the page's drag state open.
+                                    // 见网格委托：被销毁的委托不得让页面的拖拽状态保持打开。
+                                    onDragAborted: function (id) { page.abortDrag() }
                                     onContextRequested: function (id, sx, sy) {
                                         cardMenu.openFor(id, sx, sy)
                                     }
@@ -1420,6 +1645,8 @@ Item {
                                     onSweepApply: function (id) { page.applySweep(id) }
                                     onSweepAt: function (sceneX, sceneY) { page.sweepAt(sceneX, sceneY) }
                                     onSweepEnd: { page.endSweep() }
+                                        }
+                                    }
                                 }
 
                                 // See the grid delegate: `swap` marks the card with four edge
@@ -1460,50 +1687,6 @@ Item {
                                     }
                                 }
 
-                                Rectangle {
-                                    visible: page.dropMode === "insert"
-                                             && page.dropIndex
-                                                === textSlot.modelRow
-                                             && page.dragStickerId >= 0
-                                             && page.dragStickerId
-                                                !== textSlot.stickerId
-                                             && !page.dropVertical
-                                    width: 3
-                                    height: parent.height
-                                    radius: 1
-                                    color: theme.uiColors.foreground
-                                    anchors.left: page.dropAfter
-                                                  ? undefined : parent.left
-                                    anchors.leftMargin: page.dropAfter
-                                                       ? 0 : -page.cardGap / 2 - 1
-                                    anchors.right: page.dropAfter
-                                                    ? parent.right : undefined
-                                    anchors.rightMargin: page.dropAfter
-                                                          ? -page.cardGap / 2 - 1 : 0
-                                }
-
-                                Rectangle {
-                                    visible: page.dropMode === "insert"
-                                             && page.dropIndex
-                                                === textSlot.modelRow
-                                             && page.dragStickerId >= 0
-                                             && page.dragStickerId
-                                                !== textSlot.stickerId
-                                             && page.dropVertical
-                                    width: parent.width
-                                    height: 3
-                                    radius: 1
-                                    color: theme.uiColors.foreground
-                                    anchors.top: page.dropAfter
-                                                 ? undefined : parent.top
-                                    anchors.topMargin: page.dropAfter
-                                                       ? 0 : -page.cardGap / 2 - 1
-                                    anchors.bottom: page.dropAfter
-                                                    ? parent.bottom : undefined
-                                    anchors.bottomMargin: page.dropAfter
-                                                          ? -page.cardGap / 2 - 1
-                                                          : 0
-                                }
                             }
                         }
                     }
@@ -1615,7 +1798,8 @@ Item {
                                     && Math.abs(point.x - tabMouse.pressX) > 8)
                                 tabMouse.dragging = true
                             if (tabMouse.dragging)
-                                tabMouse.dropIndex = groupBar.indexAt(point.x, point.y)
+                                tabMouse.dropIndex = groupBar.indexAt(point.x + groupBar.contentX,
+                                                              point.y + groupBar.contentY)
                         }
                         onReleased: function (mouse) {
                             if (tabMouse.dragging && tabMouse.dropIndex >= 0) {
@@ -1842,8 +2026,25 @@ Item {
         objectName: "dragGhost"
         visible: page.dragStickerId >= 0
         z: 900
-        width: Math.max(24, page.dragCardWidth)
-        height: Math.max(24, page.dragCardHeight)
+        // A square slot around a 2:1 GIF reads as a white card with a green band.
+        // The ghost takes the sticker's own aspect inside the same box, so the
+        // picture fills it and the proportions are unchanged; text cards keep the
+        // slot they were laid out in.
+        // 2:1 的 GIF 放在方形槽位里会读成"白卡 + 一条绿带"。悬浮卡片在同一盒子内采用
+        // 贴纸自身比例，使图片填满它且比例不变；文字卡片保持它被排布时的槽位。
+        readonly property real ghostAspect: page.dragIsText ? 1.0
+            : Math.max(0.25, Math.min(4.0, page.dragAspect))
+        readonly property real slotWidth: Math.max(24, page.dragCardWidth)
+        readonly property real slotHeight: Math.max(24, page.dragCardHeight)
+        // Fit the sticker's aspect INSIDE the card slot, never stretch it: a wide
+        // bitmap becomes a short floating card, a tall one becomes narrow.
+        // 在卡片槽位"内"适配贴纸比例，绝不拉伸：宽图变成矮的悬浮卡，高图变成窄的。
+        readonly property real fittedWidth: slotWidth / slotHeight > ghostAspect
+            ? slotHeight * ghostAspect : slotWidth
+        readonly property real fittedHeight: slotWidth / slotHeight > ghostAspect
+            ? slotHeight : slotWidth / ghostAspect
+        width: page.dragIsText ? slotWidth : fittedWidth
+        height: page.dragIsText ? slotHeight : fittedHeight
         // Centred on the cursor, exactly like the card the user grabbed.
         // 以光标为中心，与用户抓起的那张卡片一致。
         x: page.dragScenePoint.x - width / 2
@@ -1860,14 +2061,99 @@ Item {
             border.width: 2
         }
 
+        // A still frame is the instant placeholder; for an animated GIF the
+        // `AnimatedImage` is layered ON TOP of it and keeps playing while the card
+        // is in flight. Both use PreserveAspectFit, so the floating card keeps the
+        // sticker's original proportions instead of stretching it to the slot.
+        // 静态帧是即时占位；动画 GIF 的 `AnimatedImage` 叠在它"上面"，并在拖拽期间持续
+        // 播放。两者都用 PreserveAspectFit，悬浮卡片保持贴纸原始比例，而不是被拉伸到槽位
+        // 尺寸。
         Image {
             anchors.fill: parent
             anchors.margins: 4
-            source: page.dragPreviewUrl
+            // The still preview stays visible UNDER the animated layer. It is
+            // already decoded for the card (the provider serves it), so it
+            // appears immediately and prevents the "blank white card" flash
+            // while `AnimatedImage` opens the GIF.
+            // 静态预览始终显示在动画层"下面"。它已为卡片解码（由提供器提供），因此立即
+            // 出现，避免 `AnimatedImage` 打开 GIF 期间闪出"空白白卡"。
+            visible: !page.dragIsText
+            source: page.dragPreviewUrl !== ""
+                    ? page.dragPreviewUrl : page.dragMediaUrl
             fillMode: Image.PreserveAspectFit
             cache: false
             smooth: true
             asynchronous: true
+        }
+
+        AnimatedImage {
+            objectName: "dragAnimatedImage"
+            anchors.fill: parent
+            anchors.margins: 4
+            visible: !page.dragIsText && page.dragAnimated
+            source: page.dragMediaUrl
+            playing: visible
+            fillMode: Image.PreserveAspectFit
+            cache: false
+            smooth: true
+        }
+
+        Text {
+            objectName: "dragGhostText"
+            anchors.fill: parent
+            anchors.margins: 10
+            visible: page.dragIsText
+            text: page.dragText
+            wrapMode: Text.Wrap
+            maximumLineCount: 8
+            elide: Text.ElideRight
+            color: theme.text
+            font.family: theme.fontFamily
+            font.pixelSize: 12
+        }
+    }
+
+    // ---- insertion guide -------------------------------------------------
+    //
+    // A single accent bar with a soft halo, drawn at page level for both the grid
+    // and the masonry. See `insertGuideVisible` for why this is not inside the
+    // delegate.
+    // 页面级的单条强调色引导条（带柔和光晕），网格与瀑布流共用。为什么不放在委托里，见
+    // `insertGuideVisible` 的说明。
+    Item {
+        id: insertGuide
+        objectName: "insertGuide"
+        visible: page.insertGuideVisible
+        z: 890
+
+        readonly property real inset: Math.max(2, page.cardGap / 2)
+        // A thin line, not a glowing capsule: the guide should read as part of
+        // the theme, like a caret, rather than as a second control.
+        // 细线而不是发光胶囊：引导条应与主题融为一体，像文本光标一样，而不是第二个控件。
+        readonly property real thickness: 2
+        readonly property real lineX: page.dropAfter
+            ? page.guideLeft + page.guideWidth - inset - thickness
+            : page.guideLeft + inset
+        readonly property real lineY: page.dropAfter
+            ? page.guideTop + page.guideHeight - inset - thickness
+            : page.guideTop + inset
+        readonly property real lineLength: page.dropVertical
+            ? Math.max(8, page.guideWidth - page.cardGap)
+            : Math.max(8, page.guideHeight - page.cardGap)
+
+        x: page.dropVertical ? page.guideLeft + inset : lineX
+        y: page.dropVertical ? lineY : page.guideTop + inset
+        width: page.dropVertical ? lineLength : thickness
+        height: page.dropVertical ? thickness : lineLength
+        opacity: 1.0
+
+        // One solid line, foreground-coloured so it is white on the dark theme
+        // and dark on the light one. No halo, no shader, no translucent layer.
+        // 一条实线，用前景色：深色主题下为白、浅色主题下为深色。没有光晕、没有着色器、
+        // 没有半透明层。
+        Rectangle {
+            anchors.fill: parent
+            color: theme.uiColors.foreground
         }
     }
 
@@ -1958,7 +2244,7 @@ Item {
             text: page.app ? page.app.trE("rearrange",
                                           page.app.languageEpoch) : ""
             enabled: page.app && page.app.groups.currentId >= 0
-            onTriggered: page.app.rearrangeGroup(page.gridColumns())
+            onTriggered: page.app.rearrangeGroup(page.gridColumnCount())
         }
         UiMenuSeparator {}
         UiMenuItem {
@@ -2240,6 +2526,14 @@ Item {
         property int targetId: -1
         property string targetName: ""
         property bool editingText: false
+        // A BINDING (not assigned in `openFor`), so the language epoch can re-evaluate it
+        // while the dialog is open; `editingText` drives which key is used.
+        // 一条"绑定"（不在 `openFor` 里赋值），使语言纪元能在对话框打开期间重新求值；
+        // `editingText` 决定用哪个键。
+        title: page.app
+               ? page.app.trE(editDialog.editingText ? "edit_text_dialog" : "rename",
+                              page.app.languageEpoch)
+               : ""
 
         function openFor(id) {
             var row = page.app.sticker(id)
@@ -2248,7 +2542,6 @@ Item {
             targetName = row.original_name || ""
             nameField.text = editingText ? (row.text_content || "") : targetName
             textField.text = editingText ? (row.text_content || "") : ""
-            title = page.app.tr(editingText ? "edit_text_dialog" : "rename")
             open()
             if (editingText) {
                 textField.forceActiveFocus()
@@ -2271,8 +2564,15 @@ Item {
 
             Label {
                 Layout.fillWidth: true
-                text: page.app.tr(editDialog.editingText ? "edit_text_prompt"
-                                                          : "new_name")
+                // `trE` with the epoch, not `tr`: this is a BINDING, so without the epoch
+                // it kept the language it was first evaluated in while the dialog stayed
+                // alive (dialogs are created once at startup and never rebuilt).
+                // 用带纪元的 `trE` 而不是 `tr`：这是一条"绑定"，没有纪元时它会一直保留首次求值
+                // 时的语言，而对话框只在启动时创建一次、从不重建。
+                text: page.app ? page.app.trE(
+                                     editDialog.editingText ? "edit_text_prompt"
+                                                            : "new_name",
+                                     page.app.languageEpoch) : ""
                 color: theme.textMuted
                 font.pixelSize: theme.fontSizeSmall
                 wrapMode: Text.WordWrap

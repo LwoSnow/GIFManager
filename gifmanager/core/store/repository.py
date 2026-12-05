@@ -78,7 +78,7 @@ class DataStore:
         if initialize:
             schema.initialize(self._conn)
             schema.cleanup_duplicate_builtins(
-                self._conn, self._emojis_dir, file_ops.rename_dir,
+                self._conn, self._emojis_dir, file_ops.move_file,
                 invalidate_cache=self._invalidate_group_cache)
 
     # ---- lifecycle / 生命周期 -------------------------------------------

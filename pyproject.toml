@@ -42,15 +42,16 @@ pillow = ["Pillow==12.3.0"]
 dev = ["pyinstaller>=6.0"]
 
 [project.scripts]
-# The Qt WIDGETS shell, kept under its historical name.
-# Qt "Widgets" 外壳，保留其历史名称。
-gifmanager = "gifmanager.frontend.qt.shell:main"
-# The QML front-end: the rebuilt interface, and the one `python -m gifmanager` runs.
-# QML 前端：重建后的界面，也是 `python -m gifmanager` 所运行的。
+# The QML front-end is the only front-end: `python -m gifmanager` and both console
+# scripts now run it. The old Widgets entry point was removed with the Qt Widgets
+# shell itself.
+# QML 前端是唯一前端：`python -m gifmanager` 与两个控制台脚本现在都运行它。旧的
+# Widgets 入口随 Qt Widgets 外壳一起移除。
+gifmanager = "gifmanager.__main__:main"
 gifmanager-qml = "gifmanager.__main__:main"
 
 [project.gui-scripts]
-gifmanager-gui = "gifmanager.frontend.qt.shell:main"
+gifmanager-gui = "gifmanager.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/LwoSnow/GIFManager"
@@ -65,14 +66,36 @@ packages = [
     "gifmanager.platform",
     "gifmanager.backend",
     "gifmanager.frontend",
+    "gifmanager.frontend.qml",
     "gifmanager.frontend.qt",
-    "gifmanager.frontend.qt.dialogs",
-    "gifmanager.frontend.qt.theme",
-    "gifmanager.frontend.qt.widgets",
 ]
 
 [tool.setuptools.package-data]
-gifmanager = ["../../resources/language/*.json"]
+# The QML front-end is DATA, not Python: without these patterns a wheel built from this
+# project contains zero `.qml` files and `pip install .` produces an application whose
+# window cannot load (`shell/Main.qml` is missing). The earlier `"../../resources/..."`
+# pattern escaped the package directory and setuptools silently collected nothing.
+# QML 前端是"数据"而不是 Python：缺少这些模式时，本项目构建出的 wheel 里一个 `.qml` 都没有，
+# `pip install .` 装出来的是一个窗口加载不起来的应用（`shell/Main.qml` 不存在）。旧的
+# `"../../resources/..."` 模式逃出了包目录，setuptools 会静默地什么都不收集。
+"gifmanager.frontend.qml" = [
+    "*.conf",
+    "shell/*.qml",
+    "views/*.qml",
+    "components/*.qml",
+    "components/ui/*.qml",
+]
+
+# Read-only bundled resources. Installed under `share/gifmanager`, which
+# `core.paths.resources_dir()` looks up relative to `sys.prefix`; a source checkout still
+# finds `./resources`, so both layouts resolve without duplicating files in the tree.
+# 只读随包资源。安装到 `share/gifmanager`，`core.paths.resources_dir()` 会相对 `sys.prefix`
+# 查找它；源码目录仍找到 `./resources`，因此两种布局都能解析，而树里无需复制文件。
+[tool.setuptools.data-files]
+"share/gifmanager/language" = ["resources/language/*.json"]
+"share/gifmanager/fonts" = ["resources/fonts/*.ttf"]
+"share/gifmanager/icons" = ["resources/icons/*"]
+"share/gifmanager" = ["resources/update_signing_key.pem"]
 
 [tool.setuptools.exclude-package-data]
 "*" = ["__pycache__/*"]

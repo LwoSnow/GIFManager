@@ -192,26 +192,8 @@ def describe_hotkey(binding):
     return binding.describe(current_platform_key())
 
 
-def theme_stylesheet(theme_name):
-    # Stylesheet for a theme name, defaulting to dark /
-    # 某主题名对应的样式表，默认深色
-    from gifmanager.frontend.qt.theme import STYLESHEETS
-
-    return STYLESHEETS.get(theme_name, STYLESHEETS["dark"])
-
-
-def apply_theme(app, theme_name):
-    # Apply a theme to the QApplication and return the name actually used /
-    # 把主题应用到 QApplication 并返回实际使用的名称
-    name = theme_name if theme_name in settings_model.THEMES else settings_model.THEME_DARK
-    app.setStyleSheet(theme_stylesheet(name))
-    return name
-
-
 __all__ = [
     "BackendAdapter",
-    "apply_theme",
     "current_platform_key",
     "describe_hotkey",
-    "theme_stylesheet",
 ]

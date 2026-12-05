@@ -9,6 +9,13 @@ import re
 _SETUP_NAME_RE = re.compile(
     r"GIFManager-Setup-(\d+)\.(\d+)\.(\d+)\.exe$", re.IGNORECASE)
 
+# The first dotted version anywhere in a release tag. Tags are hand-written
+# ("Update-v1.0.6", "v2.0.0", "release-2.1.0"), so the version is searched for rather
+# than assumed to be the whole string.
+# 发布标签中任意位置的第一个点分版本号。标签是手写的（"Update-v1.0.6"、"v2.0.0"、
+# "release-2.1.0"），因此版本号是"搜索"出来的，而不是假定整串就是版本。
+_TAG_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
 
 # Parse "a.b.c" into a tuple (a, b, c); None when invalid.
 # 把 "a.b.c" 解析为元组 (a, b, c)；非法时返回 None。
@@ -16,6 +23,18 @@ def parse_version(text):
     if not isinstance(text, str):
         return None
     m = re.fullmatch(r"\s*(\d+)\.(\d+)\.(\d+)\s*", text)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+# Extract the version tuple from a release tag such as "Update-v1.0.6"; None when the
+# tag contains no dotted version.
+# 从发布标签（如 "Update-v1.0.6"）中提取版本元组；标签不含点分版本时返回 None。
+def parse_tag_version(text):
+    if not isinstance(text, str):
+        return None
+    m = _TAG_VERSION_RE.search(text)
     if not m:
         return None
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
@@ -77,5 +96,6 @@ __all__ = [
     "format_version",
     "is_newer",
     "parse_setup_name",
+    "parse_tag_version",
     "parse_version",
 ]

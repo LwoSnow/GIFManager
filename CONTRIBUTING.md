@@ -21,7 +21,7 @@ pip install -e .                # the gifmanager / gifmanager-qml commands
 python -m gifmanager            # the QML interface releases ship
 ```
 
-`gifmanager` on its own starts the retired Qt Widgets shell. `python -m gifmanager`,
+starts the QML interface
 `gifmanager-qml` and `apps/gifmanager_qml.py` all start the QML one, which is the interface you
 are usually fixing. The console scripts only exist after that editable install.
 
@@ -93,7 +93,7 @@ satisfies both descriptions means the split is wrong, and the check will say so.
 ## Tests
 
 `make test` discovers `tests/unit/` and `tests/integration/` and runs them with Qt offscreen; it
-is 125 tests today. Behaviour that can be observed without a window belongs there.
+is 155 tests today. Behaviour that can be observed without a window belongs there.
 
 Anything that only breaks in the interface goes in a `tests/smoke_*.py` script. No assertion can
 judge whether a window looks right; `the grid created 0 delegates for 24 rows` is a fact.

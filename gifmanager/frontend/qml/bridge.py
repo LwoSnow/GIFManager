@@ -865,10 +865,30 @@ class BackendBridge(QObject):
             return False
         if item is None:
             return False
-        try:
-            return item.property("text") is not None
-        except Exception:
-            return False
+        # Class-name whitelist, NOT "has a `text` property": QML `Button` and `Label`
+        # have `text` too, and buttons take active focus on click (StrongFocus), so the
+        # property test reported "editing text" after any toolbar click - which made
+        # the application-level filter swallow Ctrl+C (copy selected sticker) and
+        # Ctrl+V (paste stickers) for the rest of the session. The class list is the
+        # same one `_edits_text` already uses.
+        # 用类名白名单，而不是"有 `text` 属性"：QML 的 `Button` 与 `Label` 也有 `text`，
+        # 而按钮在点击时会取得活动焦点（StrongFocus），因此该属性判断会在任何一次工具栏点击
+        # 之后报告"正在编辑文本"——应用级过滤器于是会把 Ctrl+C（复制选中贴纸）与 Ctrl+V
+        # （粘贴贴纸）吞掉，直到本次会话结束。类名表沿用 `_edits_text` 已经使用的那一份。
+        node = item
+        while node is not None:
+            try:
+                name = node.metaObject().className()
+            except RuntimeError:
+                return False
+            if any(token in name for token in (
+                    "TextInput", "TextEdit", "TextField", "TextArea", "SpinBox")):
+                return True
+            try:
+                node = node.parentItem()
+            except (RuntimeError, AttributeError):
+                return False
+        return False
 
     def _start_global_wheel(self):
         # Alt+wheel over ANOTHER application's window, which is where a tray tool is
@@ -972,16 +992,18 @@ class BackendBridge(QObject):
         if not lines:
             return False
 
-        before = store.count_emojis_in_group(group_id)
-        for line in lines:
-            store.add_text_emoji(group_id, line)
-        created = store.count_emojis_in_group(group_id) - before
+        # One transaction for the whole paste: per-line `add_text_emoji` committed
+        # each line separately (a WAL fsync per line), so pasting 200 lines meant 200
+        # commits on the GUI thread.
+        # 整次粘贴用一个事务：逐行 `add_text_emoji` 每行单独提交（每行一次 WAL fsync），
+        # 因此粘贴 200 行意味着 GUI 线程上 200 次提交。
+        created, duplicated = store.add_text_emojis(group_id, lines)
         if created <= 0:
             self._emit_status(self.tr("text_duplicate"), STATUS_NORMAL_MS)
             return True
         self._adapter.notify_library_changed()
         message = self._t("pasted_to", group=str(group.get("name") or ""))
-        skipped = len(lines) - created
+        skipped = duplicated
         if skipped > 0:
             message += " " + self._t("import_skip_dup", count=skipped)
         self._emit_status(message, STATUS_NORMAL_MS)
@@ -1921,12 +1943,30 @@ class BackendBridge(QObject):
         # Merge and let the library notification refresh the models: `notify("library")` inside
         # the backend
         # travels through `library_changed`, which reloads the group bar and the grid exactly once.
+        #
+        # The merge runs synchronously on this thread (SQLite's one connection cannot be
+        # shared with a worker), but it is now batched, and the progress callback pumps
+        # the event loop a few times a second so the dialog keeps painting.
         # 合并，并让素材库通知刷新模型：后端内的 `notify("library")` 经 `library_changed` 传递，恰好
         # 重载一次分组栏与网格。
+        #
+        # 合并在本线程同步执行（SQLite 的单连接无法与工作线程共享），但它现在已批量化，而进度回调
+        # 每秒泵几次事件循环，使对话框持续绘制。
         summary = {"groups": 0, "stickers": 0, "texts": 0, "duplicates": 0,
                    "missing": 0, "failed": 0, "path": directory}
+        from PySide6.QtWidgets import QApplication
+
+        application = QApplication.instance()
+        ticks = {"rows": 0}
+
+        def progress(_done, _total):
+            ticks["rows"] += 1
+            if application is not None and ticks["rows"] % 50 == 0:
+                application.processEvents()
+
         try:
-            summary = self._adapter.backend.merge_legacy_library(directory)
+            summary = self._adapter.backend.merge_legacy_library(
+                directory, progress=progress)
         except Exception:
             log.exception("bridge: merging the legacy library failed")
             self._emit_status(self.tr("legacy_merge_failed"), STATUS_LONG_MS)
@@ -2047,19 +2087,25 @@ class BackendBridge(QObject):
             previous_id = -1
         if not self._adapter.backend.store.delete_group(group_id):
             return self._group_result(False, "group_delete_failed", group)
-        # See `createGroup` for why the reload is NOT called here explicitly.
-        # 为什么此处不显式重载，见 `createGroup`。
-        self._adapter.notify_library_changed()
         if was_current:
-            # Leaving the deleted group selected would show an empty grid for a group
-            # that no longer exists.
-            # 让已删除的分组保持选中，会为一个不再存在的分组显示空网格。
+            # Select the neighbour BEFORE announcing the change, so the ONE reload
+            # that the notification performs already has the new selection. The
+            # previous version notified first (a reload that still pointed at the
+            # deleted group, i.e. an empty grid), then selected and reloaded AGAIN:
+            # measured two full model resets, two delegate rebuilds and a visible
+            # empty-state flash per deletion.
+            # 在宣告变更"之前"选中相邻分组，使通知触发的那"一次"重载已经带有新选择。旧版本先通知
+            # （一次仍指向已删除分组、即空网格的重载），然后选中并"再次"重载：实测每次删除有两次
+            # 整模重置、两轮委托重建，以及一次可见的空状态闪烁。
             self._groups.select(previous_id)
-            self._reload_stickers()
             if self._adapter.settings.remember_group and previous_id >= 0:
                 name = self._groups.nameOf(previous_id) or ""
                 if name and name != (self._adapter.settings.last_group_name or ""):
                     self._adapter.save_session(last_group_name=name)
+        # See `createGroup` for why the reload is NOT called explicitly: the
+        # notification performs it exactly once.
+        # 为什么此处不显式重载，见 `createGroup`：通知恰好执行一次重载。
+        self._adapter.notify_library_changed()
         return self._group_result(True, "group_deleted",
                                  {"name": group["name"], "count": count})
 
@@ -2240,9 +2286,15 @@ class BackendBridge(QObject):
 
     # ---- card operations / 卡片操作 --------------------------------------
 
-    @Slot(int)
+    @Slot(int, result=bool)
     def copySticker(self, sticker_id):
         # Put one sticker on the clipboard, in the mode the settings ask for.
+        #
+        # Returns True only when the clipboard was actually written, so a caller that
+        # follows the copy with a synthetic paste (the card-click send path) can skip
+        # the paste instead of pasting whatever was on the clipboard BEFORE - the
+        # previous version returned None and `sendSticker` pasted unconditionally,
+        # which turns a failed copy into "I clicked A and B got pasted".
         #
         # # Why there are two modes at all
         #
@@ -2262,6 +2314,10 @@ class BackendBridge(QObject):
         # never used it, which is why the original's hard-won fix was missing here.
         # 按设置要求的模式把一张贴纸放进剪贴板。
         #
+        # 仅在剪贴板"确实"被写入时返回 True，使随后还要合成一次粘贴的调用方（卡片点击发送
+        # 路径）可以跳过粘贴，而不是粘贴剪贴板"之前"的内容——旧版本返回 None 且
+        # `sendSticker` 无条件粘贴，于是"复制失败"变成了"我点的是 A，贴出来的是 B"。
+        #
         # # 为什么存在两种模式
         #
         # 聊天软件对"粘贴"的理解并不一致。文件 URL 是 QQ 与微信会转换成图片的形式，也是唯一
@@ -2276,20 +2332,20 @@ class BackendBridge(QObject):
         # 原项目那个来之不易的修复在此缺失的原因。
         row = self._stickers.rowById(sticker_id)
         if not row:
-            return
+            return False
         text = row.get("text_content")
         if text:
             QGuiApplication.clipboard().setText(text)
             self._adapter.backend.store.increment_use_count(sticker_id)
             self._global_sort_after_use(row)
             self._emit_status(self.tr("clipboard_copied"), STATUS_BRIEF_MS)
-            return
+            return True
 
         store = self._adapter.backend.store
         path = store.emoji_filepath(row)
         if not path:
             self._emit_status(self.tr("clipboard_copy_failed"), STATUS_NORMAL_MS)
-            return
+            return False
 
         # The send copy is the file path the clipboard will reference: the original
         # file unless it is an oversized GIF, in which case it is a downscaled temp
@@ -2307,11 +2363,12 @@ class BackendBridge(QObject):
         mime = self._build_clipboard_mime(send_path)
         if mime is None:
             self._emit_status(self.tr("clipboard_copy_failed"), STATUS_NORMAL_MS)
-            return
+            return False
         QGuiApplication.clipboard().setMimeData(mime)
         store.increment_use_count(sticker_id)
         self._global_sort_after_use(row)
         self._emit_status(self._copied_status(row), STATUS_NORMAL_MS)
+        return True
 
     def _build_clipboard_mime(self, path):
         # Build the clipboard payload for one image file, or None when the file
@@ -2410,8 +2467,8 @@ class BackendBridge(QObject):
         window = self._window
         if not path or window is None:
             return False
-        from PySide6.QtCore import QMimeData, QUrl
-        from PySide6.QtGui import QDrag
+        from PySide6.QtCore import QMimeData, QSize, QUrl
+        from PySide6.QtGui import QDrag, QImageReader, QPixmap
 
         mime = QMimeData()
         mime.setUrls([QUrl.fromLocalFile(path)])
@@ -2421,6 +2478,27 @@ class BackendBridge(QObject):
         mime.setText(row.get("original_name") or path)
         drag = QDrag(window)
         drag.setMimeData(mime)
+        # The OS drag image is what the user sees once the pointer leaves the
+        # window. Without a pixmap Windows shows a generic file icon, which makes
+        # the transition from the in-scene ghost look like the sticker was lost.
+        # Decode through `QImageReader` with a scaled request: `QPixmap(path)` would
+        # decode the first GIF frame at its full size on the GUI thread.
+        # 一旦指针离开窗口，用户看到的就是系统拖拽图像。没有 pixmap 时 Windows 会显示
+        # 通用文件图标，使场景内幽灵到原生拖拽的过渡看起来像"贴纸丢了"。
+        # 经 `QImageReader` 按缩放请求解码：`QPixmap(path)` 会在 GUI 线程上按原始尺寸解码
+        # GIF 的第一帧。
+        pixmap = QPixmap()
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        native = reader.size()
+        if native.isValid():
+            reader.setScaledSize(native.scaled(QSize(96, 96), Qt.KeepAspectRatio))
+        image = reader.read()
+        if not image.isNull():
+            pixmap = QPixmap.fromImage(image)
+        if not pixmap.isNull():
+            drag.setPixmap(pixmap)
+            drag.setHotSpot(pixmap.rect().center())
         try:
             drag.exec(Qt.CopyAction)
         except Exception:
@@ -2435,13 +2513,24 @@ class BackendBridge(QObject):
         # the chat window the focus tracker remembered. This is the click path
         # of the original project; `copySticker` stays the clipboard-only form
         # the tray and the context menu use.
+        #
+        # The paste happens ONLY when the copy actually wrote the clipboard. A
+        # failed copy used to be followed by Ctrl+V anyway, which pasted whatever
+        # the clipboard held from before (often the previous sticker) into the chat
+        # window - an unrecoverable wrong message caused by an invisible failure.
         # 一次卡片点击的完整发送序列：剪贴板载荷、使用计数、状态行，然后——当
         # `auto_input` 开启时——向焦点跟踪器记住的聊天窗口粘贴一次。这是原项目的
         # 点击路径；`copySticker` 保留为托盘与右键菜单使用的纯复制形式。
+        #
+        # 只有复制"确实"写入剪贴板时才粘贴。复制失败后仍发 Ctrl+V 会把你剪贴板里"之前"的内容
+        # （往往是上一张贴纸）贴进聊天窗口——一次不可撤销的误发，而触发它的失败是看不见的。
         row = self._stickers.rowById(sticker_id)
         if not row:
             return
-        self.copySticker(sticker_id)
+        if not self.copySticker(sticker_id):
+            # `copySticker` already reported why; do not paste stale contents.
+            # `copySticker` 已经说明原因；不要粘贴陈旧内容。
+            return
         if not self._adapter.settings.auto_input:
             return
         self._dispatch_paste()
@@ -2743,8 +2832,7 @@ class BackendBridge(QObject):
         if not ids:
             return False
         store = self._adapter.backend.store
-        moved = sum(1 for sticker_id in ids
-                    if store.move_emoji(sticker_id, target_group_id))
+        moved = store.move_emojis(ids, target_group_id)
         self._adapter.notify_library_changed()
         if moved:
             self._emit_status(
@@ -3685,6 +3773,27 @@ class BackendBridge(QObject):
         from gifmanager import platform as platform_layer
 
         return platform_layer.current().key
+
+    @Property(str, constant=True)
+    def platformLabel(self):
+        # Human-readable platform plus the INTERPRETER's bitness. `platformName`
+        # is `sys.platform` ("win32", "linux", "darwin") - on Windows that string
+        # is "win32" even for a 64-bit process, because it names the API family,
+        # not the architecture. Showing it raw made the About page look like a
+        # 32-bit build. The updater keeps using `platformName`; only the display
+        # changes.
+        # 供人阅读的平台名加"解释器"位数。`platformName` 是 `sys.platform`
+        #（"win32"、"linux"、"darwin"）——Windows 上 64 位进程同样是 "win32"，
+        # 因为它命名的是 API 家族而不是架构。直接显示会让关于页看起来像 32 位构建。
+        # 更新器仍使用 `platformName`，只改显示。
+        import struct
+
+        from gifmanager import platform as platform_layer
+
+        names = {"win32": "Windows", "linux": "Linux", "darwin": "macOS"}
+        key = platform_layer.current().key
+        bits = struct.calcsize("P") * 8
+        return f"{names.get(key, key)} {bits}-bit"
 
     @Property(str, notify=libraryChanged)
     def status(self):

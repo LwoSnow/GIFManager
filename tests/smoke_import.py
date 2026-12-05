@@ -171,6 +171,61 @@ def main():
             problems.append(
                 f"re-import skipped {report.get('skipped')}, expected 3")
 
+        section("a large import uses the parallel batch path")
+        # `BATCH_MIN_FILES` is 12; 14 distinct files must all arrive, and the report
+        # must still account for every one of them. This path converts in a worker
+        # pool, so it trades per-file error NAMES for speed - the counts must not.
+        # `BATCH_MIN_FILES` 是 12；14 个不同文件必须全部到达，而报告仍必须说明每一个。
+        # 该路径在工作线程池里转换，因此用"逐文件错误名"换速度——但计数不能错。
+        big_source = os.path.join(tmp, "big")
+        os.makedirs(big_source)
+        for index in range(14):
+            make_png(os.path.join(big_source, f"bulk-{index:02d}.png"),
+                     colour=(20 + index * 10, 80, 160))
+        result = bridge.importFiles([big_source])
+        print("big start            :", result)
+        if not result.get("started"):
+            problems.append(f"the large import did not start: {result}")
+        big_report = pump(app, adapter, bridge)
+        print("big report           :", big_report)
+        if big_report.get("imported") != 14:
+            problems.append(
+                f"the batch path imported {big_report.get('imported')}, expected 14")
+        if big_report.get("rejected"):
+            problems.append(
+                f"the batch path rejected {big_report.get('rejected')} file(s)")
+        errors = [str(item) for item in big_report.get("errors", [])]
+        if errors:
+            problems.append(f"the clean batch reported errors: {errors}")
+        accounted = (big_report.get("imported", 0)
+                     + big_report.get("skipped", 0)
+                     + big_report.get("rejected", 0))
+        if accounted != 14:
+            problems.append(
+                f"the batch report accounts for {accounted} of 14 files")
+
+        section("a QQ account folder imports through the normal path")
+        # The bridge's QQ slot must reuse the importer, not invent a second one: that
+        # is what keeps duplicate detection, conversion and progress identical.
+        # 桥的 QQ 槽必须复用导入器，而不是另造一套：这正是让查重、转换与进度保持一致的
+        # 原因。
+        qq_ori = os.path.join(tmp, "qq-ori")
+        os.makedirs(qq_ori)
+        make_png(os.path.join(qq_ori, "qq-one.png"), colour=(90, 40, 200))
+        make_png(os.path.join(qq_ori, "qq-two.png"), colour=(40, 190, 90))
+        qq_result = bridge.importQqEmoji(qq_ori, image_group)
+        print("qq start             :", qq_result)
+        if not qq_result.get("started"):
+            problems.append(f"the QQ folder import did not start: {qq_result}")
+        qq_report = pump(app, adapter, bridge)
+        print("qq report            :", qq_report)
+        if qq_report.get("imported") != 2:
+            problems.append(
+                f"the QQ folder imported {qq_report.get('imported')}, expected 2")
+        missing = bridge.importQqEmoji(os.path.join(tmp, "not-there"), image_group)
+        if missing.get("started"):
+            problems.append("a missing QQ folder was accepted")
+
         section("a refused import says so instead of importing nothing")
         bridge.selectGroup(text_group)
         app.processEvents()

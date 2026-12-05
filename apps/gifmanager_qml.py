@@ -1,21 +1,13 @@
 """Launcher for the QML interface.
 
-A separate entry point from `gifmanager_qt.py` on purpose. The two front-ends are
-complete, independent implementations of the same backend contract, and keeping
-one launcher each is what lets them be compared — against the same data directory,
-on the same machine, without editing a file between runs. A single launcher with a
-mode flag would make a comparison test's result depend on an environment variable.
-
-It keeps the layers straight the same way: it enables development imports when run
+This is the only front-end launcher left: the retired Qt Widgets shell and its
+`gifmanager_qt.py` entry point were removed. It enables development imports when run
 from a checkout, then hands control to the QML shell.
 
 QML 界面的启动器。
 
-刻意与 `gifmanager_qt.py` 分开作为入口。两个前端是同一后端契约的两套完整、独立的实现，
-各留一个启动器才能让它们被对比——同一数据目录、同一台机器、运行之间无需改文件。用带模式
-开关的单一启动器会让对比测试的结果取决于一个环境变量。
-
-它同样保持各层职责清晰：从源码目录运行时启用开发导入，随后把控制权交给 QML 外壳。
+这是剩下的唯一前端启动器：已退役的 Qt Widgets 外壳及其 `gifmanager_qt.py` 入口都已移除。
+它从源码目录运行时启用开发导入，随后把控制权交给 QML 外壳。
 """
 import os
 import sys

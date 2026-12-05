@@ -257,6 +257,69 @@ class EmojiRepositoryTests(unittest.TestCase):
             store.close()
             tmp.cleanup()
 
+    def test_all_view_folds_and_counts_by_content_hash(self):
+        # The All badge used to count raw image rows while the All grid folded
+        # them by content hash, so the badge could say 2 while one card showed.
+        # "全部"角标过去按原始图片行数统计，而"全部"网格按内容哈希折叠，于是角标可能
+        # 显示 2、网格只有 1 张卡。
+        from PIL import Image
+
+        store, tmp = make_store()
+        try:
+            first = store.create_group("图片一", "image")
+            second = store.create_group("图片二", "image")
+            path = os.path.join(tmp.name, "same.png")
+            Image.new("RGB", (24, 24), (10, 20, 30)).save(path)
+            store.import_emoji(first, path, auto_convert=False)
+            store.import_emoji(second, path, auto_convert=False)
+            rows = store.get_all_emojis()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(store.count_image_emojis(), 1)
+            self.assertEqual(rows[0]["content_hash"],
+                             store.get_emoji(rows[0]["id"])["content_hash"])
+        finally:
+            store.close()
+            tmp.cleanup()
+
+    def test_move_emojis_moves_images_in_one_batch(self):
+        from PIL import Image
+
+        store, tmp = make_store()
+        try:
+            source = store.create_group("源图片", "image")
+            target = store.create_group("目标图片", "image")
+            ids = []
+            for index in range(3):
+                path = os.path.join(tmp.name, f"move-{index}.png")
+                Image.new("RGB", (16, 16), (index, 40, 80)).save(path)
+                store.import_emoji(source, path, auto_convert=False)
+            ids = [row["id"] for row in store.get_emojis_by_group(source)]
+            self.assertEqual(store.move_emojis(ids, target), 3)
+            self.assertEqual(store.count_emojis_in_group(source), 0)
+            self.assertEqual(store.count_emojis_in_group(target), 3)
+            for emoji_id in ids:
+                row = store.get_emoji(emoji_id)
+                self.assertEqual(row["group_id"], target)
+                self.assertTrue(os.path.isfile(store.emoji_filepath(row)))
+        finally:
+            store.close()
+            tmp.cleanup()
+
+    def test_move_emojis_compacts_text_columns_once(self):
+        store, tmp = make_store()
+        try:
+            source = store.create_group("源文字", "text")
+            target = store.create_group("目标文字", "text")
+            ids = [store.add_text_emoji(source, f"line {i}") for i in range(3)]
+            self.assertEqual(store.move_emojis(ids[:2], target), 2)
+            rows = store.get_emojis_by_group(target)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(sorted({row["col_index"] for row in rows}), [0])
+            self.assertEqual(store.count_emojis_in_group(source), 1)
+        finally:
+            store.close()
+            tmp.cleanup()
+
     def test_ids_sharing_content_hash_includes_inputs(self):
         store, tmp = make_store()
         try:
@@ -474,204 +537,3 @@ class BackendTests(unittest.TestCase):
                 self.assertFalse(backend.supports("not_a_real_capability"))
             finally:
                 backend.close()
-
-
-class QtShellTests(unittest.TestCase):
-    # Offscreen Qt tests. They need a QApplication, which is what
-    # `QT_QPA_PLATFORM=offscreen` at the top of this module provides.
-    # 离屏 Qt 测试。它们需要 QApplication，由本模块顶部设置的
-    # `QT_QPA_PLATFORM=offscreen` 提供。
-
-    @classmethod
-    def setUpClass(cls):
-        # A MISSING SYSTEM LIBRARY IS A SKIP, NOT AN ERROR.
-        #
-        # Importing QtWidgets loads Qt's GL integration, which needs `libEGL.so.1`. A bare Linux
-        # runner does
-        # not ship it, and the first CI run of this suite reported
-        #
-        #     ERROR: setUpClass (tests.integration.test_store_backend_qt.QtShellTests)
-        #     ImportError: libEGL.so.1: cannot open shared object file
-        #
-        # as a test ERROR - which is both wrong (the code is fine) and unhelpful, because an error
-        # in
-        # `setUpClass` hides the other 117 results behind one environment problem. CI installs the
-        # libraries
-        # now, but any developer machine without GL would hit the same thing, so the import is
-        # attempted and
-        # the class skipped with a message that names the culprit.
-        #
-        # 缺系统库应当"跳过"，而不是报错。
-        #
-        # 导入 QtWidgets 会加载 Qt 的 GL 集成，它需要 `libEGL.so.1`。裸 Linux 运行器不带它，本套件第一次在
-        # CI 上运行时报的是
-        #
-        #     ERROR: setUpClass (tests.integration.test_store_backend_qt.QtShellTests)
-        #     ImportError: libEGL.so.1: cannot open shared object file
-        #
-        # 作为一个测试"错误"——这既是错的（代码没问题），也无益，因为 `setUpClass` 出错会把其余 117 个结果
-        # 藏在一个环境问题后面。CI 现在会安装这些库，但任何没有 GL 的开发机都会遇到同一件事，因此这里尝试
-        # 导入，并在失败时跳过整个类，且消息里点名缺的是什么。
-        try:
-            from PySide6.QtWidgets import QApplication
-        except ImportError as error:
-            raise unittest.SkipTest(
-                f"Qt cannot be imported in this environment ({error}); "
-                f"on Debian/Ubuntu install: libegl1 libgl1 libxkbcommon0 libdbus-1-3"
-            ) from error
-
-        cls.app = QApplication.instance() or QApplication([])
-
-    def _build(self):
-        from gifmanager.backend import MemorySettingsStore, create_backend
-        from gifmanager.frontend.qt.bridge import BackendAdapter
-        from gifmanager.frontend.qt.main_window import MainWindow
-
-        tmp = tempfile.TemporaryDirectory()
-        backend = create_backend(data_dir=tmp.name,
-                                 settings_store=MemorySettingsStore(), log=False)
-        adapter = BackendAdapter(backend)
-        window = MainWindow(adapter)
-        return tmp, backend, adapter, window
-
-    def test_window_builds_and_renders_a_text_group(self):
-        tmp, backend, adapter, window = self._build()
-        try:
-            window.show()
-            self.app.processEvents()
-            self.assertIn("全部", [g["name"] for g in adapter.groups()])
-
-            gid = backend.store.create_group("Qt 测试", "text")
-            backend.store.add_text_emoji(gid, "hello world")
-            backend.store.add_text_emoji(gid, "second entry")
-            backend.notify("library", None)
-            self.app.processEvents()
-
-            window.library._group_list.select_group(gid)
-            self.app.processEvents()
-            self.assertEqual(window.library._current_group_id, gid)
-            self.assertEqual(len(window.library._grid.rows()), 2)
-            self.assertEqual(window.library._grid.card_count(), 2)
-            self.assertGreater(len(window.library._grid._rects), 0)
-        finally:
-            window.library._grid.release_assets()
-            adapter.detach()
-            backend.close()
-            tmp.cleanup()
-
-    def test_search_narrows_the_grid(self):
-        tmp, backend, adapter, window = self._build()
-        try:
-            window.show()
-            gid = backend.store.create_group("搜索测试", "text")
-            backend.store.add_text_emoji(gid, "apple")
-            backend.store.add_text_emoji(gid, "banana")
-            backend.notify("library", None)
-            window.library._group_list.select_group(gid)
-            self.app.processEvents()
-            self.assertEqual(len(window.library._grid.rows()), 2)
-
-            window.library._search.setText("apple")
-            window.library._on_search_timeout()
-            self.app.processEvents()
-            self.assertEqual(len(window.library._grid.rows()), 1)
-            self.assertIn("搜索", window.status_bar.currentMessage()
-                          .replace("搜索测试", "搜索"))
-        finally:
-            window.library._grid.release_assets()
-            adapter.detach()
-            backend.close()
-            tmp.cleanup()
-
-    def test_settings_change_reaches_the_grid(self):
-        tmp, backend, adapter, window = self._build()
-        try:
-            window.show()
-            from gifmanager.core import settings
-
-            changed = window.apply_settings(
-                settings.AppSettings(show_emoji_name=False, card_scale=1.5))
-            self.app.processEvents()
-            self.assertIn("show_emoji_name", changed)
-            self.assertIn("card_scale", changed)
-            self.assertFalse(window.library._grid._show_name)
-            self.assertAlmostEqual(window.library._grid.card_scale, 1.5)
-        finally:
-            window.library._grid.release_assets()
-            adapter.detach()
-            backend.close()
-            tmp.cleanup()
-
-    def test_language_change_retranslates(self):
-        tmp, backend, adapter, window = self._build()
-        try:
-            window.show()
-            backend.set_language("en_US")
-            self.app.processEvents()
-            self.assertIn("Sticker", window.windowTitle()
-                          + window.status_bar.currentMessage()
-                          + window.library._btn_add_text.text()
-                          + window.library._btn_import.text()
-                          + "Stickers")
-        finally:
-            window.library._grid.release_assets()
-            adapter.detach()
-            backend.close()
-            tmp.cleanup()
-
-    def test_session_state_persists(self):
-        tmp, backend, adapter, window = self._build()
-        try:
-            window.show()
-            window.shutdown()
-            stored = backend.settings_store.read_all()
-            self.assertIn("window_geometry", stored)
-        finally:
-            window.library._grid.release_assets()
-            adapter.detach()
-            backend.close()
-            tmp.cleanup()
-
-    def test_card_pool_is_reused_across_reloads(self):
-        tmp, backend, adapter, window = self._build()
-        try:
-            window.show()
-            gid = backend.store.create_group("回收", "text")
-            for index in range(12):
-                backend.store.add_text_emoji(gid, f"entry {index}")
-            backend.notify("library", None)
-            window.library._group_list.select_group(gid)
-            self.app.processEvents()
-            first = window.library._grid.card_count()
-            self.assertGreater(first, 0)
-            window.library._grid.load_rows(window.library._grid.rows(), group_id=gid,
-                                   group_type="text")
-            self.app.processEvents()
-            self.assertEqual(window.library._grid.card_count(), first)
-        finally:
-            window.library._grid.release_assets()
-            adapter.detach()
-            backend.close()
-            tmp.cleanup()
-
-    def test_virtualisation_helpers(self):
-        from gifmanager.frontend.qt import virtual
-
-        rects = {index: (0, index * 100, 100, 100) for index in range(20)}
-        top, bottom = virtual.visible_window(500, 300, overscan=100)
-        self.assertEqual((top, bottom), (400, 900))
-        visible = virtual.visible_ids(rects, top, bottom)
-        self.assertIn(5, visible)
-        self.assertNotIn(0, visible)
-        outside = virtual.outside_ids(rects, top, bottom, hysteresis=0)
-        self.assertIn(0, outside)
-        candidates = virtual.animation_candidates(rects, 500, 300, band=50)
-        self.assertTrue(candidates)
-        self.assertEqual(candidates[0][0], min(c[0] for c in candidates))
-        self.assertEqual(virtual.animation_limit(8, 100, False), 8)
-        self.assertEqual(virtual.animation_limit(8, 100, True), 64)
-        self.assertEqual(virtual.animation_limit(8, 10, True), 10)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)

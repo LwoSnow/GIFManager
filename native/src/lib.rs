@@ -53,7 +53,6 @@ use std::ptr;
 use std::slice;
 
 use fast_image_resize as fir;
-use rayon::prelude::*;
 
 /// Bytes per pixel in every buffer this library produces.
 /// 本库产出的每个缓冲的每像素字节数。
@@ -66,6 +65,34 @@ pub const ERR_BAD_ARGUMENT: c_int = 1;
 pub const ERR_IO: c_int = 2;
 pub const ERR_DECODE: c_int = 3;
 pub const ERR_UNSUPPORTED: c_int = 4;
+/// A panic was caught at the FFI boundary / 在 FFI 边界捕获到 panic
+pub const ERR_PANIC: c_int = 5;
+
+/// Hard limits so a decompression bomb becomes an error, not an abort.
+///
+/// `vec![0; n]` and `Vec::extend_from_slice` abort the process on allocation
+/// failure; `try_reserve` lets the FFI boundary return `ERR_DECODE` instead.
+/// 硬上限，使解压炸弹变成错误而不是 abort。
+///
+/// 分配失败时 `vec![0; n]` 与 `Vec::extend_from_slice` 会终止进程；`try_reserve`
+/// 让 FFI 边界改为返回 `ERR_DECODE`。
+const MAX_FRAMES: usize = 2048;
+const MAX_PIXELS: usize = 40_000_000;
+const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+fn try_zeroed(len: usize) -> Option<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(len).ok()?;
+    buffer.resize(len, 0);
+    Some(buffer)
+}
+
+fn try_clone_bytes(source: &[u8]) -> Option<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(source.len()).ok()?;
+    buffer.extend_from_slice(source);
+    Some(buffer)
+}
 
 // ---------------------------------------------------------------------------
 // Error reporting
@@ -89,6 +116,26 @@ fn set_error(code: c_int, message: impl AsRef<str>) {
     LAST_ERROR.with(|slot| {
         *slot.borrow_mut() = std::ffi::CString::new(text).ok();
     });
+}
+
+/// Run `body`, converting a panic into a normal error result.
+///
+/// `extern "C"` may not unwind: a panic reaching the boundary aborts the
+/// Python process. Every exported function that allocates or decodes runs its
+/// body through this guard, so a Rust bug becomes `ERR_PANIC` and a Python
+/// exception instead.
+/// 运行 `body`，把 panic 转成普通错误结果。
+///
+/// `extern "C"` 不得展开：到达边界的 panic 会终止 Python 进程。每个会分配或解码的
+/// 导出函数都经此守卫运行函数体，使 Rust 的缺陷变成 `ERR_PANIC` 与一个 Python 异常。
+fn guard<R>(fallback: R, body: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(_) => {
+            set_error(ERR_PANIC, "a Rust panic was caught at the FFI boundary");
+            fallback
+        }
+    }
 }
 
 fn clear_error() {
@@ -189,6 +236,7 @@ pub unsafe extern "C" fn gifmanager_decode_gif(
     path: *const c_char,
     target: u32,
 ) -> *mut GifFrames {
+    guard(std::ptr::null_mut(), || {
     clear_error();
 
     if path.is_null() {
@@ -243,12 +291,47 @@ pub unsafe extern "C" fn gifmanager_decode_gif(
     // 合成画布。GIF 帧是持久画布上的增量，处置方式决定上一帧是保留、恢复为背景，还是
     // 恢复为此前的内容。旧的 C 解码器完全忽略处置方式，这就是某些贴纸出现拖影或黑底的
     // 原因。
-    let mut canvas = vec![0u8; width * height * BPP];
-    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let pixels = width.saturating_mul(height);
+    if pixels > MAX_PIXELS {
+        set_error(ERR_DECODE, "GIF canvas is too large / GIF 画布过大");
+        return ptr::null_mut();
+    }
+    let canvas_len = pixels * BPP;
+    let mut canvas = match try_zeroed(canvas_len) {
+        Some(canvas) => canvas,
+        None => {
+            set_error(ERR_DECODE, "cannot allocate the GIF canvas / 无法分配 GIF 画布");
+            return ptr::null_mut();
+        }
+    };
+    let (out_width, out_height) = scale_target(width, height, target as usize);
+    let frame_bytes = out_width * out_height * BPP;
+    if frame_bytes > MAX_TOTAL_BYTES {
+        set_error(ERR_DECODE, "GIF output is too large / GIF 输出过大");
+        return ptr::null_mut();
+    }
+    // Frames are resized and appended IMMEDIATELY instead of being collected at
+    // full canvas size first. The old pipeline kept N full-size canvases, then N
+    // resized copies, then the packed output - roughly 3x the frame data at peak,
+    // enough for `handle_alloc_error` to abort the process.
+    // 每帧合成后立即缩放并追加，而不是先收集 N 份全尺寸画布。旧流水线同时保留 N 份
+    // 全尺寸画布、N 份缩放副本与打包输出——峰值约 3 倍帧数据，足以让
+    // `handle_alloc_error` 终止进程。
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut offsets: Vec<u64> = Vec::new();
     let mut delays: Vec<u32> = Vec::new();
+    let reserve_hint = frame_bytes.saturating_mul(8).min(MAX_TOTAL_BYTES);
+    if buffer.try_reserve(reserve_hint).is_err() {
+        set_error(ERR_DECODE, "cannot allocate the GIF frame buffer / 无法分配 GIF 帧缓冲");
+        return ptr::null_mut();
+    }
     let mut restore: Option<Vec<u8>> = None;
 
     loop {
+        if offsets.len() >= MAX_FRAMES {
+            set_error(ERR_DECODE, "GIF has too many frames / GIF 帧数过多");
+            return ptr::null_mut();
+        }
         let frame = match decoder.read_next_frame() {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
@@ -259,12 +342,38 @@ pub unsafe extern "C" fn gifmanager_decode_gif(
         };
 
         if frame.dispose == gif::DisposalMethod::Previous {
-            restore = Some(canvas.clone());
+            restore = match try_clone_bytes(&canvas) {
+                Some(previous) => Some(previous),
+                None => {
+                    set_error(ERR_DECODE,
+                              "cannot snapshot the GIF canvas / 无法快照 GIF 画布");
+                    return ptr::null_mut();
+                }
+            };
         }
 
         blit_frame(&mut canvas, width, height, frame);
 
-        frames.push(canvas.clone());
+        if buffer.len().saturating_add(frame_bytes) > MAX_TOTAL_BYTES {
+            set_error(ERR_DECODE, "GIF output exceeds the limit / GIF 输出超过上限");
+            return ptr::null_mut();
+        }
+        if buffer.try_reserve(frame_bytes).is_err() {
+            set_error(ERR_DECODE,
+                      "cannot grow the GIF frame buffer / 无法扩展 GIF 帧缓冲");
+            return ptr::null_mut();
+        }
+        offsets.push(buffer.len() as u64);
+        if (out_width, out_height) != (width, height) {
+            let scaled = resize_rgba(&canvas, width, height, out_width, out_height);
+            if scaled.len() != frame_bytes {
+                set_error(ERR_DECODE, "GIF resize produced a wrong size / GIF 缩放尺寸错误");
+                return ptr::null_mut();
+            }
+            buffer.extend_from_slice(&scaled);
+        } else {
+            buffer.extend_from_slice(&canvas);
+        }
 
         // Convert the crate's 10 ms units to milliseconds and clamp, so a stored
         // 0 cannot spin a core and a corrupt huge value cannot freeze a slot.
@@ -286,30 +395,11 @@ pub unsafe extern "C" fn gifmanager_decode_gif(
         }
     }
 
-    if frames.is_empty() {
+    if offsets.is_empty() {
         set_error(ERR_DECODE, "GIF contains no frames / GIF 不含任何帧");
         return ptr::null_mut();
     }
-
-    // Scale every frame in parallel. This is the one stage that parallelises
-    // cleanly: LZW decoding is sequential by nature, but resampling is not.
-    // 并行缩放每一帧。这是唯一能干净并行化的阶段：LZW 解码本质串行，重采样不是。
-    let (out_width, out_height) = scale_target(width, height, target as usize);
-    if (out_width, out_height) != (width, height) {
-        frames = frames
-            .par_iter()
-            .map(|frame| resize_rgba(frame, width, height, out_width, out_height))
-            .collect();
-    }
-
-    let frame_count = frames.len();
-    let frame_bytes = out_width * out_height * BPP;
-    let mut buffer: Vec<u8> = Vec::with_capacity(frame_bytes * frame_count);
-    let mut offsets: Vec<u64> = Vec::with_capacity(frame_count);
-    for frame in &frames {
-        offsets.push(buffer.len() as u64);
-        buffer.extend_from_slice(frame);
-    }
+    let frame_count = offsets.len();
 
     let mut boxed = Box::new(GifFrames {
         width: out_width as u32,
@@ -349,8 +439,8 @@ pub unsafe extern "C" fn gifmanager_decode_gif(
     std::mem::forget(delays);
 
     Box::into_raw(boxed)
+    })
 }
-
 /// Tenths of a millisecond per unit of `gif::Frame::delay`.
 ///
 /// The GIF specification stores the delay as centiseconds (hundredths of a
@@ -617,6 +707,7 @@ pub unsafe extern "C" fn gifmanager_frames_copy(
     index: u32,
     destination: *mut c_uchar,
 ) -> u64 {
+    guard(0, || {
     if frames.is_null() || destination.is_null() || index >= (*frames).frame_count {
         return 0;
     }
@@ -625,8 +716,8 @@ pub unsafe extern "C" fn gifmanager_frames_copy(
     let source = slice::from_raw_parts((*frames).buffer.add(offset), frame_bytes);
     ptr::copy_nonoverlapping(source.as_ptr(), destination, frame_bytes);
     frame_bytes as u64
+    })
 }
-
 /// Release a decoded animation and everything it owns.
 ///
 /// Safe to call with null. / 释放已解码的动画及其持有的一切。传空指针安全。
@@ -638,6 +729,7 @@ pub unsafe extern "C" fn gifmanager_frames_copy(
 /// `frames` 必须来自 `gifmanager_decode_gif`，且此后不得再使用。
 #[no_mangle]
 pub unsafe extern "C" fn gifmanager_frames_free(frames: *mut GifFrames) {
+    guard((), || {
     if frames.is_null() {
         return;
     }
@@ -655,8 +747,8 @@ pub unsafe extern "C" fn gifmanager_frames_free(frames: *mut GifFrames) {
         let count = boxed.frame_count as usize;
         drop(Vec::from_raw_parts(boxed.delays, count, count));
     }
+    })
 }
-
 // ---------------------------------------------------------------------------
 // Thumbnail decoding
 // ---------------------------------------------------------------------------
@@ -691,6 +783,7 @@ pub unsafe extern "C" fn gifmanager_decode_thumbnail(
     path: *const c_char,
     box_side: u32,
 ) -> *mut Thumbnail {
+    guard(std::ptr::null_mut(), || {
     clear_error();
 
     if path.is_null() {
@@ -736,8 +829,8 @@ pub unsafe extern "C" fn gifmanager_decode_thumbnail(
     std::mem::forget(buffer);
     boxed.width = out_width as u32;
     Box::into_raw(boxed)
+    })
 }
-
 /// Width of a decoded thumbnail / 已解码缩略图的宽度
 ///
 /// # Safety
@@ -785,14 +878,15 @@ pub unsafe extern "C" fn gifmanager_thumbnail_copy(
     thumb: *const Thumbnail,
     destination: *mut c_uchar,
 ) -> u64 {
+    guard(0, || {
     if thumb.is_null() || destination.is_null() {
         return 0;
     }
     let total = gifmanager_thumbnail_bytes(thumb) as usize;
     ptr::copy_nonoverlapping((*thumb).buffer, destination, total);
     total as u64
+    })
 }
-
 /// Release a decoded thumbnail / 释放已解码的缩略图
 ///
 /// # Safety
@@ -802,6 +896,7 @@ pub unsafe extern "C" fn gifmanager_thumbnail_copy(
 /// `thumb` 必须来自 `gifmanager_decode_thumbnail`，且不得再使用。
 #[no_mangle]
 pub unsafe extern "C" fn gifmanager_thumbnail_free(thumb: *mut Thumbnail) {
+    guard((), || {
     if thumb.is_null() {
         return;
     }
@@ -810,8 +905,8 @@ pub unsafe extern "C" fn gifmanager_thumbnail_free(thumb: *mut Thumbnail) {
         let total = boxed.width as usize * boxed.height as usize * BPP;
         drop(Vec::from_raw_parts(boxed.buffer, total, total));
     }
+    })
 }
-
 // ---------------------------------------------------------------------------
 // Diagnostics
 // ---------------------------------------------------------------------------

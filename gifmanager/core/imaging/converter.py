@@ -242,25 +242,105 @@ class MediaConverter:
 
     def convert_to_gif(self, src, dst):
         # Convert any supported image to GIF. Returns True on success.
+        #
+        # # Pillow is the built-in animation path
+        #
+        # Pillow reads every frame of an animated PNG/WebP and writes them back as a
+        # GIF, so keeping a sticker animated does NOT require an external ffmpeg.
+        # ffmpeg remains the fallback for anything Pillow cannot decode; MJPEG frame
+        # sequences are split here by marker scanning and handed to Pillow.
+        #
+        # This is the difference that matters for the installer size: the program no
+        # longer needs to ship the whole ffmpeg toolchain just to preserve animation.
         # 把任意受支持的图片转为 GIF。成功返回 True。
+        #
+        # # Pillow 是内置的动画路径
+        #
+        # Pillow 会读取动画 PNG/WebP 的每一帧并写回 GIF，因此"让贴纸保持动态"不需要外部
+        # ffmpeg。ffmpeg 仍作为 Pillow 无法解码时的回退；MJPEG 帧序列在此按标记拆分后
+        # 交给 Pillow。
+        #
+        # 这正是对安装包体积有意义的差别：程序不再为了保留动画而必须携带整个 ffmpeg 工具链。
         kind = signatures.content_kind(src)
         if kind == signatures.KIND_GIF:
             return self.copy_as_gif(src, dst)
         if kind in (signatures.KIND_PNG, signatures.KIND_WEBP):
-            if signatures.is_animated_image(src):
-                if self._ffmpeg_convert_to_gif(src, dst):
-                    return True
-                return self._pillow_convert_to_gif(src, dst)
+            # Animated or still: Pillow first, because it is already a dependency and
+            # keeps every frame. ffmpeg only if Pillow refuses the file.
+            # 无论动画还是静态：先 Pillow，因为它已是依赖且保留全部帧。只有 Pillow 拒绝
+            # 该文件时才用 ffmpeg。
             return (self._pillow_convert_to_gif(src, dst)
                     or self._ffmpeg_convert_to_gif(src, dst))
         if kind == signatures.KIND_JPEG:
-            if signatures.is_mjpeg(src) and self._ffmpeg_convert_to_gif(src, dst):
-                return True
+            if signatures.is_mjpeg(src):
+                if self._pillow_mjpeg_to_gif(src, dst):
+                    return True
+                if self._ffmpeg_convert_to_gif(src, dst):
+                    return True
             return (self._pillow_convert_to_gif(src, dst)
                     or self._ffmpeg_convert_to_gif(src, dst))
         if self._pillow_convert_to_gif(src, dst):
             return True
         return self._ffmpeg_convert_to_gif(src, dst)
+
+    @staticmethod
+    def _split_mjpeg(data):
+        # Split a motion-JPEG byte stream into complete JPEG images.
+        #
+        # SOI (FF D8) and EOI (FF D9) are markers, not entropy bytes: the entropy
+        # coder stuffs a zero after every FF, so a raw FF D9 cannot appear inside a
+        # scan. That makes marker scanning exact without parsing every segment.
+        # 把 motion-JPEG 字节流拆成完整的 JPEG 图像。
+        #
+        # SOI（FF D8）与 EOI（FF D9）是标记而非熵字节：熵编码器在每个 FF 后填充 0，
+        # 因此扫描内部不会出现裸的 FF D9。这使标记扫描无需解析每个段就能精确工作。
+        frames = []
+        index = 0
+        while True:
+            start = data.find(b"\xff\xd8", index)
+            if start < 0:
+                break
+            end = data.find(b"\xff\xd9", start + 2)
+            if end < 0:
+                break
+            frames.append(data[start:end + 2])
+            index = end + 2
+        return frames
+
+    def _pillow_mjpeg_to_gif(self, src, dst):
+        # Build an animated GIF from an MJPEG sequence without ffmpeg.
+        # 不经 ffmpeg，从 MJPEG 序列构建动画 GIF。
+        try:
+            from io import BytesIO
+
+            from PIL import Image
+        except ImportError:
+            _warn("mjpeg: Pillow not installed for %s", src)
+            return False
+        try:
+            with open(src, "rb") as handle:
+                data = handle.read()
+            pieces = self._split_mjpeg(data)
+            if len(pieces) < 2:
+                return False
+            frames = []
+            for piece in pieces:
+                with Image.open(BytesIO(piece)) as frame:
+                    converted = frame.convert("RGB")
+                    converted.thumbnail((self._max_dim, self._max_dim))
+                    frames.append(converted.convert(
+                        "P", palette=Image.Palette.ADAPTIVE))
+            frames[0].save(
+                dst, "GIF", save_all=True, append_images=frames[1:],
+                duration=100, loop=0, optimize=True, disposal=2)
+        except Exception as exc:
+            _warn("mjpeg: conversion failed for %s -> %s (%s)", src, dst, exc)
+            file_ops.remove_quietly(dst)
+            return False
+        ok = file_ops.is_nonempty_file(dst)
+        if not ok:
+            _warn("mjpeg: output %s missing or empty (src=%s)", dst, src)
+        return ok
 
     def copy_as_gif(self, src, dst):
         # Copy a GIF verbatim, upgrading a GIF87a header to GIF89a.

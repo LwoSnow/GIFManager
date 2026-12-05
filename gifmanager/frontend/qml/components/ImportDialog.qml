@@ -29,6 +29,9 @@ UiDialog {
     // The image groups an import may target, refreshed on every open.
     // 导入可去的图片分组，每次打开时刷新。
     property var targets: []
+    // QQ accounts with personal emoji folders, scanned when the dialog opens.
+    // 有个人表情目录的 QQ 账号，对话框打开时扫描。
+    property var qqAccounts: []
 
     anchors.centerIn: parent
     modal: true
@@ -211,6 +214,86 @@ UiDialog {
             }
         }
 
+        // ---- QQ one-click import ------------------------------------------
+        //
+        // 1.0.6 had this as a submenu of "import"; it lives in the dialog here
+        // because the dialog is where the target group is chosen. Hidden when no
+        // account is found, which is also how Linux/macOS behave (no QQ layout).
+        // ---- QQ 一键导入 --------------------------------------------------
+        //
+        // 1.0.6 把它做成了"导入"的子菜单；这里放在对话框内，因为目标分组正是在此选择。
+        // 找不到账号时隐藏，Linux/macOS 也是这样（没有 QQ 布局）。
+        ColumnLayout {
+            // Plain `Column` + explicit-width rows rather than a Repeater inside this
+            // layout: a Repeater is itself a zero-size item, and mixing it with layout
+            // children leaves a stray gap. Each row anchors its own two ends.
+            // 用普通 `Column` 加显式宽度的行，而不是把 Repeater 放进本布局：Repeater 本身
+            // 是零尺寸元素，与布局子项混用会留下多余间隙。每一行自己锚定两端。
+            Layout.fillWidth: true
+            spacing: theme.spacingTight
+            visible: importDialog.qqAccounts.length > 0
+
+            Label {
+                Layout.fillWidth: true
+                text: importDialog.app
+                      ? importDialog.app.trE("import_qq",
+                                             importDialog.app.languageEpoch)
+                      : ""
+                color: theme.textMuted
+                font.pixelSize: theme.fontSizeSmall
+            }
+
+            Column {
+                id: qqList
+                Layout.fillWidth: true
+                spacing: 4
+
+                Repeater {
+                    model: importDialog.qqAccounts
+
+                    delegate: Item {
+                        id: qqRow
+                        required property var modelData
+                        width: qqList.width
+                        height: 30
+
+                        Label {
+                            anchors.left: parent.left
+                            anchors.right: qqButton.left
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "QQ " + qqRow.modelData.qq
+                                  + "  (" + qqRow.modelData.count + ")"
+                            color: theme.text
+                            font.pixelSize: theme.fontSizeSmall
+                            elide: Text.ElideRight
+                        }
+                        UiButton {
+                            id: qqButton
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            size: "sm"
+                            variant: "outline"
+                            text: importDialog.app
+                                  ? importDialog.app.trE(
+                                        "import_start",
+                                        importDialog.app.languageEpoch)
+                                  : ""
+                            onClicked: {
+                                if (!importDialog.app)
+                                    return
+                                var report = importDialog.app.importQqEmoji(
+                                            qqRow.modelData.path,
+                                            targetGroup.currentValue)
+                                if (report.started)
+                                    importDialog.close()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- progress -----------------------------------------------------
         ColumnLayout {
             Layout.fillWidth: true
@@ -275,9 +358,13 @@ UiDialog {
                     if (!report.started) {
                         importDialog.app.showStatus(
                             importDialog.app.trE("import_could_not_start", importDialog.app.languageEpoch), 3000)
-                    } else {
-                        importDialog.close()
                     }
+                    // Do NOT close here. The dialog's 取消 button is the ONLY cancel
+                    // affordance for a running import, and closing the dialog took it
+                    // away at exactly the moment it became useful. The dialog closes
+                    // itself when the import finishes.
+                    // 此处"不要"关闭。对话框里的"取消"按钮是运行中导入的唯一取消入口，而在
+                    // 它刚好变得有用的那一刻关闭对话框，把它拿走了。导入结束时对话框会自行关闭。
                 }
             }
             UiButton {
@@ -294,5 +381,21 @@ UiDialog {
         // Refresh the target list at open time (new groups included).
         // 打开时刷新目标列表（包含新建分组）。
         targets = importDialog.app ? importDialog.app.importTargets() : []
+        // Scan QQ once per open. The scan is a handful of directory listings, and
+        // doing it here (not on a timer) keeps an idle window free of I/O.
+        // 每次打开扫描一次 QQ。扫描只是几次目录列举，放在这里（而不是定时器里）使闲置窗口
+        // 完全没有 I/O。
+        qqAccounts = importDialog.app ? importDialog.app.qqEmojiAccounts() : []
+    }
+
+    // Close only once the batch is finished, so the cancel button stays reachable
+    // for its whole lifetime. The status bar reports the outcome.
+    // 仅在批次结束后关闭，使"取消"按钮在它的整个生命周期内都可到达。结果由状态栏报告。
+    Connections {
+        target: importDialog.app ? importDialog.app.importer : null
+        function onFinished(report) {
+            if (importDialog.visible)
+                importDialog.close()
+        }
     }
 }

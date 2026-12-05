@@ -12,10 +12,16 @@
 PySide6==6.11.1
 shiboken6==6.11.1
 
-# Pillow: fallback for image-to-GIF conversion when ffmpeg is absent.
+# Pillow: the built-in image-to-GIF path, including animated WebP/APNG frames.
+# ffmpeg is optional and only used for formats Pillow cannot decode.
 # Core also uses it for format probing and frame counting; without it those paths
 # fall back to an ffmpeg probe, or report "unknown" rather than failing.
 # Pillow：缺少 ffmpeg 时图片转 GIF 的回退方案。
 # 核心层也用它做格式探测与帧数统计；缺少时这些路径回退到 ffmpeg 探测，或如实报告
 # "未知"而不是失败。
 Pillow==12.3.0
+
+# Ed25519 verification of the update manifest. The public key ships in
+# `resources/`; the private key lives only in the release system's secret store.
+# 更新清单的 Ed25519 校验。公钥随包在 `resources/`；私钥只存在于发布系统的密钥库。
+cryptography==51.0.1

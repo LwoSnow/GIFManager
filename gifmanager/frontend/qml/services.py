@@ -38,7 +38,8 @@ reports itself unavailable rather than silently not appearing.
 """
 import logging
 
-from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtCore import (Property, QObject, QRunnable, QThreadPool, Signal,
+                            Slot)
 from PySide6.QtQuick import QQuickImageProvider
 
 log = logging.getLogger("GIFManager")
@@ -802,9 +803,17 @@ class HotkeyService(QObject):
         self.changed.emit()
 
     def _on_pressed(self):
-        # Runs on whichever thread the platform's hotkey mechanism uses, so it only
-        # emits: QML must not be touched from there.
-        # 在平台热键机制所用的线程上运行，因此它只发信号：绝不可从那里触碰 QML。
+        # Runs on whichever thread the platform's hotkey mechanism uses, so it
+        # only marshals: QML must not be touched from there. A queued invocation
+        # also guarantees the signal is delivered on the GUI thread.
+        # 在平台热键机制所用的线程上运行，因此只做转送：绝不可从那里触碰 QML。排队调用
+        # 同时保证信号在 GUI 线程投递。
+        from PySide6.QtCore import QMetaObject, Qt
+
+        QMetaObject.invokeMethod(self, "_emit_pressed", Qt.QueuedConnection)
+
+    @Slot()
+    def _emit_pressed(self):
         self.pressed.emit()
 
     def shutdown(self):
@@ -1016,6 +1025,34 @@ class AppIconProvider(QQuickImageProvider):
         return scaled
 
 
+class _FocusProbe(QRunnable):
+    # Runs `foreground_window()` off the GUI thread. On X11 that call forks
+    # `xdotool`; doing it from the 300 ms QTimer froze the interface whenever
+    # xdotool was slow (up to its 3 s timeout).
+    # 在 GUI 线程之外运行 `foreground_window()`。X11 上该调用会 fork `xdotool`；在
+    # 300 ms 定时器里做这件事，会让 xdotool 变慢时界面冻结最长 3 秒。
+    def __init__(self, tracker, input_backend):
+        super().__init__()
+        self._tracker = tracker
+        self._input = input_backend
+
+    def run(self):
+        foreground = 0
+        owns = False
+        try:
+            foreground = int(self._input.foreground_window() or 0)
+            if foreground:
+                owns = bool(self._input.owns_window(foreground))
+        except Exception:
+            foreground = 0
+        try:
+            self._tracker.probeFinished.emit(foreground, owns)
+        except RuntimeError:
+            # The tracker was destroyed while the probe was in flight.
+            # 探测器仍在运行时跟踪器已被销毁。
+            pass
+
+
 class FocusTracker(QObject):
     # Remember the last foreground window that is not ours, ported from the
     # original project's FocusGuard: clicking a sticker must paste into the chat
@@ -1025,6 +1062,8 @@ class FocusTracker(QObject):
     # 记住最近一个不属于本进程的前台窗口，自原项目的 FocusGuard 移植：点击贴纸必须
     # 把表情粘贴进用户正在输入的聊天窗口，而除观察之外管理器无从得知那个窗口。只读
     # ——它自身绝不移动焦点，这正是它不干扰管理器内正常交互的原因。
+
+    probeFinished = Signal(int, bool)
 
     # Poll interval. Frequent enough to follow the chat window, cheap enough to
     # never disturb interaction.
@@ -1036,6 +1075,8 @@ class FocusTracker(QObject):
         self._bridge = bridge
         self._target = 0
         self._tick = None
+        self._probe_running = False
+        self.probeFinished.connect(self._apply_probe)
 
     def start(self):
         from PySide6.QtCore import QTimer
@@ -1056,11 +1097,18 @@ class FocusTracker(QObject):
         input_backend = self._bridge._adapter.backend.input_backend()
         if not getattr(input_backend, "available", False):
             return
-        try:
-            foreground = int(input_backend.foreground_window() or 0)
-        except Exception:
+        # Never queue a second probe behind a slow one: xdotool can take seconds,
+        # and a pile-up of forks is worse than one late answer.
+        # 绝不在慢探测器后面再排一个：xdotool 可能花费数秒，堆积 fork 比晚一次答案更糟。
+        if self._probe_running:
             return
-        if not foreground or input_backend.owns_window(foreground):
+        self._probe_running = True
+        QThreadPool.globalInstance().start(_FocusProbe(self, input_backend))
+
+    @Slot(int, bool)
+    def _apply_probe(self, foreground, owns):
+        self._probe_running = False
+        if not foreground or owns:
             return
         self._target = foreground
 

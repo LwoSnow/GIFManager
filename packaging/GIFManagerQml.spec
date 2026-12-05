@@ -91,21 +91,36 @@ for name in ("language", "icons", "fonts"):
         raise SystemExit(f"GIFManagerQml.spec: resources/{name} is missing")
     datas.append(entry)
 
-# Optional assets / 可选资源
-for name in ("ffmpeg",):
-    entry = tree(os.path.join("resources", name))
-    if entry is not None:
-        datas.append(entry)
+# The update public key: without it a signed manifest cannot be verified.
+# 更新公钥：缺少它就无法校验签名清单。
+_update_key = os.path.join(ROOT, "resources", "update_signing_key.pem")
+if os.path.isfile(_update_key):
+    datas.append((_update_key, "resources"))
+else:
+    raise SystemExit("GIFManagerQml.spec: resources/update_signing_key.pem is missing")
+
+# ffmpeg is NOT bundled. Animated WebP/APNG and MJPEG are converted by the
+# built-in Pillow path, so shipping the whole ffmpeg toolchain only bloated the
+# installer for users who never needed it. An external ffmpeg remains an
+# optional setting for extra formats.
+# 不打包 ffmpeg。动画 WebP/APNG 与 MJPEG 由内置 Pillow 路径转换，携带整个 ffmpeg
+# 工具链只会让从不需要它的用户的安装包变大。外部 ffmpeg 仍可作为扩展格式的可选项。
 
 binaries = []
 for name in ("gifdec.dll", "libgifdec.dylib", "libgifdec.so"):
     source = os.path.join(ROOT, "resources", name)
     if os.path.isfile(source):
         binaries.append((source, "resources"))
-for name in ("ffmpeg.exe", "ffmpeg"):
-    source = os.path.join(ROOT, "resources", "ffmpeg", name)
+
+# The optional Rust image pipeline. Built by scripts/build-native.* on a
+# release; absence is fine (the Python/Qt path takes over).
+# 可选的 Rust 图像管线。发布构建由 scripts/build-native.* 生成；缺失也可，
+# 由 Python/Qt 路径接手。
+for name in ("gifmanager_native.dll", "libgifmanager_native.so",
+             "libgifmanager_native.dylib"):
+    source = os.path.join(ROOT, "resources", name)
     if os.path.isfile(source):
-        binaries.append((source, os.path.join("resources", "ffmpeg")))
+        binaries.append((source, "resources"))
 
 a = Analysis(
     [os.path.join(ROOT, "apps", "gifmanager_qml.py")],
@@ -129,7 +144,7 @@ a = Analysis(
         "gifmanager.frontend.qml.settings_model",
         "gifmanager.frontend.qml.importer",
         "gifmanager.frontend.qml.updates",
-        "gifmanager.frontend.qt.widgets.hotkey_capture",
+        "gifmanager.frontend.qt.hotkey_capture",
     ],
     hookspath=[],
     hooksconfig={},

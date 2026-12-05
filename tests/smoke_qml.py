@@ -120,6 +120,16 @@ def main():
         print("current group:", bridge.groups.currentId)
         print("stickers     :", bridge.stickers.count)
         print("view titles  :", bridge.viewTitles)
+        import struct
+
+        platform_label = bridge.platformLabel
+        print("platform     :", platform_label)
+        if f"{struct.calcsize('P') * 8}-bit" not in platform_label:
+            problems.append(
+                "the About platform label does not state the interpreter's bitness")
+        if platform_label.lower().startswith("win32"):
+            problems.append(
+                "the About platform label still shows the raw sys.platform key")
         if bridge.groups.rowCount() < 3:
             problems.append(
                 f"expected at least 3 groups, model has {bridge.groups.rowCount()}")
@@ -276,6 +286,72 @@ def main():
         if stored.get("show_emoji_name") is not False:
             problems.append("a settings edit through the QML model did not persist")
         bridge.settings.cancelPending()
+
+        section("GPU rows: detection info and dynamic choices")
+        # Back to performance, where the GPU rows live. This is the only place the
+        # info/action kinds and the adapter-named choices are exercised without a
+        # human opening the settings window.
+        # 回到"性能"，GPU 行就在那里。这是无需人工打开设置窗口即可验证信息/动作类型与
+        # 按显卡名选项的唯一地方。
+        bridge.settings.setCategory("performance")
+        app.processEvents()
+        kinds = {}
+        values = {}
+        for index in range(bridge.settings.rowCount()):
+            model_index = bridge.settings.index(index, 0)
+            field = bridge.settings.data(model_index,
+                                         bridge.settings.FieldRole)
+            kinds[field] = bridge.settings.data(model_index,
+                                                bridge.settings.KindRole)
+            values[field] = bridge.settings.data(model_index,
+                                                 bridge.settings.ValueRole)
+            if field == "gpu_pref":
+                choices = bridge.settings.data(model_index,
+                                               bridge.settings.ChoicesRole)
+                labels = [str(choice.get("label", "")) for choice in choices]
+                offered = [int(choice.get("value")) for choice in choices]
+                print("gpu_pref choices:", labels, offered)
+                # Both Windows classes must always be selectable, even when the
+                # detected adapters only covered one of them.
+                # 即使检测到的显卡只覆盖了一个类别，Windows 的两个类别也必须始终可选。
+                if 2 not in offered or 1 not in offered:
+                    problems.append(
+                        f"gpu_pref does not offer both classes: {offered}")
+        print("gpu kinds    :", {key: value for key, value in kinds.items()
+                                 if key.startswith("gpu")})
+        print("gpu values   :", {key: value for key, value in values.items()
+                                 if key.startswith("gpu")})
+        if kinds.get("gpu_adapters") != "info":
+            problems.append("gpu_adapters is not an info row")
+        if kinds.get("gpu_usage") != "info":
+            problems.append("gpu_usage is not an info row")
+        if kinds.get("gpu_target") != "info":
+            problems.append("gpu_target is not an info row")
+        if kinds.get("gpu_detect") != "action":
+            problems.append("gpu_detect is not an action row")
+        if os.name == "nt" and not str(values.get("gpu_adapters") or "").strip():
+            problems.append("the GPU adapter list is empty on Windows")
+
+        if os.name == "nt":
+            section("the GPU probe runs off the GUI thread")
+            # The per-process usage is a PowerShell query; the probe must complete
+            # without blocking the event loop, and the settings model must refresh
+            # itself when it lands.
+            # 按进程的使用情况是 PowerShell 查询；探测必须在不阻塞事件循环的情况下完成，
+            # 并在结果到达时让设置模型自行刷新。
+            import time
+
+            bridge.detectGpu()
+            deadline = time.monotonic() + 25.0
+            while (time.monotonic() < deadline
+                   and getattr(bridge, "_gpu_probe_running", False)):
+                app.processEvents()
+                time.sleep(0.02)
+            print("gpu probe done:", getattr(bridge, "_gpu_probe_done", False))
+            if not getattr(bridge, "_gpu_probe_done", False):
+                problems.append("the GPU probe never finished")
+        bridge.settings.setCategory("general")
+        app.processEvents()
 
         section("theme singleton carries the palette")
         print("theme name   :", theme.name)

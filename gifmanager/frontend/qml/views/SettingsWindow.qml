@@ -427,7 +427,7 @@ Window {
                                             Layout.preferredWidth: 130
                                             text: modelData.keys
                                             color: theme.text
-                                            font.family: "Consolas, Menlo, monospace"
+                                            font.family: theme.monoFontFamily
                                             font.pixelSize: theme.fontSizeBody
                                         }
 

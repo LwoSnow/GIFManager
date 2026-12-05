@@ -180,9 +180,26 @@ def decode_all(path, target):
     # Decode every frame of a GIF into scaled QImages.
     #
     # Returns (frames, delays) or None on failure. Runs on a worker thread.
+    #
+    # The signature check comes FIRST, and it is not an optimisation: this is called
+    # for every card that scrolls into view, including PNG/JPG/WebP stickers, and a
+    # native GIF decoder handed a PNG fails on every one of them with a logged
+    # WARNING. A thousand-image library therefore wrote a thousand warnings per visit
+    # and made the log useless for the failures that matter. The check is by CONTENT,
+    # not by extension, because a GIF renamed to `.png` is a real case this project
+    # has always supported.
     # 把 GIF 的全部帧解码为缩放后的 QImage。
     #
     # 返回 (帧列表, 延迟列表)，失败返回 None。在工作线程中执行。
+    #
+    # 签名检查放在"最前"，且它不是优化：每张滚入视野的卡片都会调用这里，包括 PNG/JPG/WebP
+    # 贴纸，而把 PNG 交给原生 GIF 解码器必然失败并为每一张写一条 WARNING。于是千图素材库
+    # 每次访问都会写下千条警告，让日志对于真正重要的失败变得无用。检查按"内容"而非扩展名，
+    # 因为把 GIF 改名为 `.png` 是本项目一直支持的真实情况。
+    from gifmanager.core.imaging import signatures
+
+    if not signatures.has_gif_signature(path):
+        return None
     native = _decode_all_native(path, target)
     if native is not None:
         return native

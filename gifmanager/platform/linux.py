@@ -31,6 +31,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 
 from gifmanager.core import hotkeys as hotkey_core
 from gifmanager.platform import base, paths as generic_paths, process
@@ -222,6 +224,33 @@ LOCK_MASK = 1 << 1
 CONTROL_MASK = 1 << 2
 MOD1_MASK = 1 << 3   # Alt / Alt 键 键
 MOD4_MASK = 1 << 6   # Super / Super 键 键
+MOD2_MASK = 1 << 4   # NumLock / 数字锁定
+
+
+class _XKeyEvent(ctypes.Structure):
+    # The prefix of Xlib's `XKeyEvent` that this backend needs. `XNextEvent`
+    # expects a full 192-byte `XEvent`, so the listener keeps a buffer of that
+    # size and casts it to this layout instead of letting Xlib write past a
+    # smaller structure.
+    # 本后端需要的 Xlib `XKeyEvent` 前缀。`XNextEvent` 需要完整的 192 字节
+    # `XEvent`，因此监听线程保留该大小的缓冲区并转换成本布局，而不是让 Xlib 写越界。
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
 
 # X11 key symbols for the named keys a global hotkey may use /
 # 全局热键可能使用的具名按键的 X11 键符
@@ -285,6 +314,20 @@ class _X11Display:
                 return False
         self.lib.XOpenDisplay.restype = ctypes.c_void_p
         self.lib.XOpenDisplay.argtypes = (ctypes.c_char_p,)
+        # Xlib must be told about threads BEFORE the display is opened. Without
+        # this, the hotkey listener thread polling the same Display while the GUI
+        # thread grabs/ungrabs is undefined behaviour.
+        # 必须在打开 Display "之前"告诉 Xlib 多线程。否则热键监听线程与 GUI 线程同时
+        # 轮询/抓取同一个 Display 属于未定义行为。
+        try:
+            self.lib.XInitThreads.restype = ctypes.c_int
+            self.lib.XInitThreads()
+        except AttributeError:
+            pass
+        self.lib.XPending.argtypes = (ctypes.c_void_p,)
+        self.lib.XPending.restype = ctypes.c_int
+        self.lib.XNextEvent.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        self.lib.XNextEvent.restype = ctypes.c_int
         self.lib.XStringToKeysym.restype = ctypes.c_ulong
         self.lib.XStringToKeysym.argtypes = (ctypes.c_char_p,)
         self.lib.XKeysymToKeycode.restype = ctypes.c_ubyte
@@ -297,6 +340,8 @@ class _X11Display:
         self.lib.XUngrabKey.argtypes = (
             ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong)
         self.lib.XSync.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        self.lib.XCloseDisplay.argtypes = (ctypes.c_void_p,)
+        self.lib.XCloseDisplay.restype = ctypes.c_int
         self.display = self.lib.XOpenDisplay(None)
         return self.display is not None
 
@@ -329,7 +374,11 @@ class X11HotkeyBackend(base.HotkeyBackend):
     def __init__(self):
         self._x11 = _X11Display()
         self._grabs = []
+        self._bindings = []
         self._handler_installed = False
+        self._grab_failed = False
+        self._thread = None
+        self._stop = threading.Event()
 
     def is_usable(self):
         return IS_LINUX and session_type() == SESSION_X11 and self._x11.open()
@@ -345,6 +394,12 @@ class X11HotkeyBackend(base.HotkeyBackend):
             ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
 
         def ignore(_display, _event):
+            # BadAccess (or any other X error) during the grab is delivered
+            # asynchronously; remember it so `register` can fail instead of
+            # returning a token for a grab that never took effect.
+            # 抓取期间的 BadAccess（或其它 X 错误）是异步投递的；记下它，使
+            # `register` 能失败，而不是为从未生效的抓取返回 token。
+            self._grab_failed = True
             return 0
 
         self._error_handler = handler_type(ignore)
@@ -354,6 +409,57 @@ class X11HotkeyBackend(base.HotkeyBackend):
             self._handler_installed = True
         except AttributeError:
             log.info("x11: XSetErrorHandler is unavailable")
+
+    def _start_listener(self):
+        # One daemon thread per backend owns the event pump for the grab
+        # connection. Without it XGrabKey only reserves the combination; the
+        # KeyPress is never read, which is the "registered but never fires"
+        # failure.
+        # 每个后端一个守护线程，负责抓取连接的事件泵。没有它，XGrabKey 只是占住组合键，
+        # KeyPress 永远不会被读取——这正是"显示已注册但永不触发"的缺陷。
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._listen, name="x11-hotkeys", daemon=True)
+        self._thread.start()
+
+    def _stop_listener(self):
+        self._stop.set()
+        thread = self._thread
+        self._thread = None
+        if (thread is not None and thread.is_alive()
+                and thread is not threading.current_thread()):
+            thread.join(timeout=0.5)
+
+    def _listen(self):
+        lib = self._x11.lib
+        display = self._x11.display
+        if lib is None or display is None:
+            return
+        buffer = ctypes.create_string_buffer(192)  # sizeof(XEvent) / XEvent 大小
+        while not self._stop.is_set():
+            try:
+                while lib.XPending(display):
+                    if lib.XNextEvent(display, ctypes.byref(buffer)) != 0:
+                        break
+                    event = ctypes.cast(
+                        buffer, ctypes.POINTER(_XKeyEvent)).contents
+                    if event.type != 2:  # KeyPress / 按键按下
+                        continue
+                    keycode = int(event.keycode)
+                    state = int(event.state) & ~(LOCK_MASK | MOD2_MASK)
+                    for item in tuple(self._bindings):
+                        if item["keycode"] != keycode or item["mods"] != state:
+                            continue
+                        try:
+                            item["callback"]()
+                        except Exception:
+                            log.exception("x11: hotkey callback failed")
+            except Exception:
+                log.exception("x11: hotkey listener stopped")
+                break
+            time.sleep(0.02)
 
     def register(self, hotkey_id, binding, callback):
         if not IS_LINUX or not binding.is_set:
@@ -376,30 +482,44 @@ class X11HotkeyBackend(base.HotkeyBackend):
         if not keycode:
             return None
         self._install_error_handler()
+        self._grab_failed = False
         root = self._x11.lib.XDefaultRootWindow(self._x11.display)
         base_mods = modifiers_to_x11(binding.modifiers)
         # GrabModifiers for every lock-key combination /
         # 为每种锁定键组合抓取
-        ignore_locks = (0, LOCK_MASK, 1 << 4)  # 1<<4 = Mod2 (usually NumLock)
-        for extra in (0, LOCK_MASK, 1 << 4, LOCK_MASK | (1 << 4)):
-            self._x11.lib.XGrabKey(
+        for extra in (0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK):
+            grabbed = self._x11.lib.XGrabKey(
                 self._x11.display, keycode, base_mods | extra, root,
                 1,  # owner_events: deliver to the grabbing client / 投递给抓取方
                 1,  # GrabModeAsync for pointer events / 指针事件异步
                 1)  # GrabModeAsync for keyboard events / 键盘事件异步
+            if not grabbed:
+                self._grab_failed = True
             self._grabs.append((keycode, base_mods | extra, root))
         self._x11.lib.XSync(self._x11.display, 0)
-        # NOTE: receiving the resulting KeyPress events needs an event loop on
-        # this X connection. That loop is left to the front-end's toolkit,
-        # which owns the connection in practice; the grab itself is what this
-        # backend guarantees.
-        # 注意：接收由此产生的 KeyPress 事件需要在本 X 连接上有事件循环。该循环交给
-        # 前端工具包，因为实际使用中连接由它持有；本后端保证的是抓取本身。
+        if self._grab_failed:
+            # Another client already owns the combination. `XGrabKey` reports
+            # this through an asynchronous X error, so without the flag `register`
+            # returned a token and the settings page claimed the hotkey worked.
+            # 另一个客户端已经占用了该组合。`XGrabKey` 通过异步 X 错误报告这一点，
+            # 没有该标志时 `register` 会返回 token，设置页便声称热键已生效。
+            log.warning("hotkey: %s is already grabbed by another client",
+                        binding.describe())
+            self.unregister(None)
+            return None
+        self._bindings.append({
+            "keycode": keycode,
+            "mods": base_mods,
+            "callback": callback,
+        })
+        self._start_listener()
         log.info("hotkey: grabbed %s (%s)", binding.describe(),
                  "0x%02x" % base_mods)
         return hotkey_id
 
     def unregister(self, token):
+        self._stop_listener()
+        self._bindings.clear()
         if not self._grabs or self._x11.display is None:
             return False
         for keycode, mods, root in self._grabs:
@@ -1331,10 +1451,14 @@ class LinuxSingleInstance(base.SingleInstanceBackend):
 
     @staticmethod
     def _address(name):
-        # Abstract-namespace address: NUL prefix, no filesystem path.
-        # 抽象命名空间地址：NUL 前缀，无文件系统路径。
+        # Abstract-namespace address: NUL prefix, no filesystem path. The UID is
+        # part of the name so two users on one machine cannot block or command
+        # each other's instance.
+        # 抽象命名空间地址：NUL 前缀，无文件系统路径。UID 是名字的一部分，使同一台机器
+        # 上的两个用户不能互相阻塞或命令对方的实例。
         safe = "".join(ch for ch in str(name) if ch.isalnum() or ch in "-_.")
-        return "\0gifmanager-" + (safe or "app")
+        uid = os.getuid() if hasattr(os, "getuid") else "user"
+        return f"\0gifmanager-{safe or 'app'}-{uid}"
 
     def acquire(self, name):
         import socket

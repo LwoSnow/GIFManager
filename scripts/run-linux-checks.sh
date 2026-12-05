@@ -6,7 +6,7 @@
 # The set of checks differs per platform in a way that matters, and getting it wrong
 # produces a red result that says nothing about the code:
 #
-#   * `smoke_launcher` starts a real application process and needs a display server plus
+#   * `smoke_qml_launcher` starts a real application process and needs a display server plus
 #     a working Qt platform plugin; in a container or a headless shell it fails for
 #     reasons unrelated to the code.
 #   * `smoke_native` and `smoke_native_contract` need the optional Rust/C decoder, which
@@ -28,7 +28,7 @@
 #
 # 检查集合按平台而变，而这一点很重要；弄错会产出一个与代码无关的红色结果：
 #
-#   * `smoke_launcher` 会启动真实应用进程，需要显示服务器与可用的 Qt 平台插件；在容器或
+#   * `smoke_qml_launcher` 会启动真实应用进程，需要显示服务器与可用的 Qt 平台插件；在容器或
 #     无头 shell 中它会因与代码无关的原因失败。
 #   * `smoke_native` 与 `smoke_native_contract` 需要可选的 Rust/C 解码器，而此处并未构建。
 #     它们本该优雅降级，因此本脚本运行它们并把结果作为"信息"报告而不是失败——而
@@ -180,16 +180,16 @@ run "unittest" "$PYTHON" -m unittest discover -s tests -t . -p "test_*.py"
 echo
 echo "=== smoke checks ==="
 run "smoke_core" "$PYTHON" tests/smoke_core.py
-run "smoke_qt" "$PYTHON" tests/smoke_qt.py
 # The REAL entry point, which no other check exercises: the others build their own
 # application object and call the internals directly, which is exactly how a launcher that
 # could not start went unnoticed.
 # "真实"入口，其他检查都不演练它：它们自行构建应用对象并直接调用内部接口，这正是一个无法启动的
 # 启动器被漏掉的原因。
 run "smoke_qml_launcher" "$PYTHON" tests/smoke_qml_launcher.py
-run "smoke_shell" "$PYTHON" tests/smoke_shell.py
-run "smoke_settings_cards" "$PYTHON" tests/smoke_settings_cards.py
 run "smoke_qml" "$PYTHON" tests/smoke_qml.py
+run "probe_drag_ghost" "$PYTHON" tests/probe_drag_ghost.py
+run "probe_masonry" "$PYTHON" tests/probe_masonry.py
+run "smoke_ui_tokens" "$PYTHON" tests/smoke_ui_tokens.py
 # Every navigation route, because a read-only property assignment made the settings page
 # unreachable while the QML still loaded with no engine warning at all.
 # 每一条导航路径，因为一次只读属性赋值会让设置页无法到达，而 QML 仍然加载且没有任何引擎警告。

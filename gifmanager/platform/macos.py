@@ -268,11 +268,31 @@ class MacInput(base.InputBackend):
         time.sleep(delay_ms / 1000.0)
         try:
             framework = ctypes.CDLL(_APP_SERVICES)
+            # EVERY prototype is declared. `CGEventCreateKeyboardEvent` returns a heap
+            # pointer which is far above 2^31 on a 64-bit build; ctypes converts an
+            # untyped Python int argument to a 32-bit `c_int`, so leaving
+            # `CGEventSetFlags`/`CFRelease` undeclared raised
+            #     ArgumentError: argument 1: OverflowError: int too long to convert
+            # on every paste. The exception was swallowed by the handler below, so
+            # "send" on macOS reported "the paste keystroke was not delivered" with no
+            # visible cause.
+            # 每个原型都声明。`CGEventCreateKeyboardEvent` 返回堆指针，在 64 位构建上远大于
+            # 2^31；ctypes 会把未声明类型的 Python int 参数按 32 位 `c_int` 转换，因此不声明
+            # `CGEventSetFlags`/`CFRelease` 会让每次粘贴抛出
+            #     ArgumentError: argument 1: OverflowError: int too long to convert
+            # 而该异常被下面的处理器吞掉，于是 macOS 上的"发送"报告"未送达按键"，且看不到原因。
+            framework.CGEventCreateKeyboardEvent.argtypes = (
+                ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool)
+            framework.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+            framework.CGEventSetFlags.argtypes = (ctypes.c_void_p, ctypes.c_uint64)
+            framework.CGEventSetFlags.restype = None
+            framework.CGEventPost.argtypes = (ctypes.c_uint32, ctypes.c_void_p)
+            framework.CGEventPost.restype = None
+            framework.CFRelease.argtypes = (ctypes.c_void_p,)
+            framework.CFRelease.restype = None
             # Virtual key 9 is "v" on the US layout; the Command flag is the
             # platform's paste modifier.
             # 虚拟键 9 在美式布局上是 "v"；Command 标志是本平台的粘贴修饰键。
-            framework.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
-            framework.CGEventPost.argtypes = (ctypes.c_uint32, ctypes.c_void_p)
             for key_down in (True, False):
                 event = framework.CGEventCreateKeyboardEvent(
                     None, 9, key_down)

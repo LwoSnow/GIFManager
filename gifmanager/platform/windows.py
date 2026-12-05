@@ -233,6 +233,25 @@ if _user32 is not None:
     _user32.EnumChildWindows.restype = _wintypes.BOOL
     _user32.GetGUIThreadInfo.argtypes = (_wintypes.DWORD, _ctypes.c_void_p)
     _user32.GetGUIThreadInfo.restype = _wintypes.BOOL
+    # Window-style and placement calls take/return pointer-width values. Without
+    # argtypes ctypes converts the HWND through C `int` (32 bits), so on a 64-bit
+    # process a handle above 2 GB is truncated and the call targets the wrong
+    # window; `GetWindowLongW` also returns a truncated LONG_PTR without restype.
+    # 窗口样式/位置调用接收并返回指针宽度的值。没有 argtypes 时 ctypes 会按 C 的 `int`
+    #（32 位）转换 HWND，64 位进程中高于 2 GB 的句柄被截断、调用落到错误的窗口；
+    # `GetWindowLongW` 缺少 restype 时同样返回被截断的 LONG_PTR。
+    _user32.GetWindowLongW.argtypes = (_wintypes.HWND, _ctypes.c_int)
+    _user32.GetWindowLongW.restype = _ctypes.c_ssize_t
+    _user32.SetWindowLongW.argtypes = (_wintypes.HWND, _ctypes.c_int,
+                                       _ctypes.c_ssize_t)
+    _user32.SetWindowLongW.restype = _ctypes.c_ssize_t
+    _user32.SetWindowPos.argtypes = (
+        _wintypes.HWND, _wintypes.HWND, _ctypes.c_int, _ctypes.c_int,
+        _ctypes.c_int, _ctypes.c_int, _wintypes.UINT)
+    _user32.SetWindowPos.restype = _wintypes.BOOL
+    _kernel32.CreateMutexW.argtypes = (
+        _ctypes.c_void_p, _wintypes.BOOL, _wintypes.LPCWSTR)
+    _kernel32.CreateMutexW.restype = _wintypes.HANDLE
 
 
 # ===========================================================================
@@ -887,6 +906,10 @@ class WindowsScrollWatcher(base.HotkeyBackend):
         self._lock = threading.RLock()
         self._running = False
         self._ready = threading.Event()
+        # Set only when the message-only window and the raw-input registration both
+        # succeeded, so `start()` can return the OUTCOME rather than "a thread exists".
+        # 仅在只消息窗口与原始输入注册都成功时置位，使 `start()` 返回"结果"而不是"线程存在"。
+        self._started = False
         # Diagnostics: how many mouse packets and wheel packets arrived. A probe can
         # move the pointer / inject a wheel and read these without a hook.
         # 诊断计数：到达了多少鼠标包与滚轮包。探针可以移动指针或注入滚轮并读取它们，
@@ -1084,6 +1107,11 @@ class WindowsScrollWatcher(base.HotkeyBackend):
             return
 
         self._thread_id = kernel32.GetCurrentThreadId()
+        # Only the SUCCESS path marks the backend as started; the failure branches
+        # above leave it False so `start()` can report the real outcome.
+        # 只有"成功"路径把后端标记为已启动；上面的失败分支让它保持 False，使 `start()` 能报告
+        # 真实结果。
+        self._started = True
         self._ready.set()
         log.info("raw wheel: listening for Alt+wheel (message-only window)")
         message = wintypes.MSG()
@@ -1110,6 +1138,7 @@ class WindowsScrollWatcher(base.HotkeyBackend):
             self._callback = callback
             self._running = True
         self._ready.clear()
+        self._started = False
         self._thread = threading.Thread(
             target=self._run, name="WinRawWheel", daemon=True)
         self._thread.start()
@@ -1117,12 +1146,13 @@ class WindowsScrollWatcher(base.HotkeyBackend):
         # "started" while the message-only window failed would keep a dead feature.
         # 报告"结果"而不只是"线程已启动"：仅消息窗口失败时若仍告诉桥"已启动"，留下的
         # 就是一个死掉的功能。
-        return self._ready.wait(timeout=2.0)
+        return self._ready.wait(timeout=2.0) and self._started
 
     def stop(self):
         if not self._running:
             return True
         self._running = False
+        self._started = False
         thread_id = self._thread_id
         if thread_id and _user32 is not None:
             try:
@@ -1224,6 +1254,17 @@ if _ctypes:
 
         _anonymous_ = ("i",)
         _fields_ = [("type", _wintypes.DWORD), ("i", _UNION)]
+
+
+if _ctypes and IS_WINDOWS:
+    # `SendInput` takes a pointer to an array of INPUT structures; without
+    # argtypes the byref is converted through the default C rules and the call
+    # can be rejected as ERROR_INVALID_PARAMETER on 64-bit.
+    # `SendInput` 接收 INPUT 结构数组的指针；没有 argtypes 时 byref 会按默认 C 规则
+    # 转换，64 位下可能以 ERROR_INVALID_PARAMETER 被拒绝。
+    _user32.SendInput.argtypes = (
+        _wintypes.UINT, _ctypes.POINTER(_INPUT), _ctypes.c_int)
+    _user32.SendInput.restype = _wintypes.UINT
 
 
 class WindowsInput(base.InputBackend):

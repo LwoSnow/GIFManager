@@ -2,7 +2,7 @@
 
 # What went wrong
 
-`_tick` emitted `frameChanged` unconditionally. That signal makes every registered card
+`_tick` emitted a frame signal unconditionally. That signal made every registered card
 assign `Image.source`, and assigning a source costs an image reload plus a texture upload.
 Since the timer is scheduled at the NEAREST frame deadline it could fire every 8 ms, so up
 to `maxAnimated` textures were re-uploaded 125 times a second with nothing visibly changing.
@@ -10,27 +10,27 @@ to `maxAnimated` textures were re-uploaded 125 times a second with nothing visib
 This counts, over a fixed wall-clock window:
 
   * how many times `_tick` ran;
-  * how many times `frameChanged` was emitted;
+  * how many times `frameAdvanced` was emitted (it carries the ids that moved);
   * how many of those ticks had no frame advance at all (pure waste).
 
-`frameChanged` must be strictly less than the tick count whenever the frame delays are longer
+`frameAdvanced` must be strictly less than the tick count whenever the frame delays are longer
 than the tick interval, and it must never exceed the number of real advances.
 
 # 测量动画器重绘的频率，因为那正是卡顿的来源。
 
 # 出了什么问题
 
-`_tick` 无条件发出 `frameChanged`。该信号让每张已注册的卡片赋值 `Image.source`，而赋值 source
+`_tick` 无条件发出帧信号。该信号让每张已注册的卡片赋值 `Image.source`，而赋值 source
 的代价是一次图像重载加一次纹理上传。由于定时器按"最近"的帧截止时刻排程，它可能每 8 毫秒触发一次，
 于是多达 `maxAnimated` 张纹理会以每秒 125 次的频率被重新上传，而画面没有任何可见变化。
 
 本脚本在固定的墙上时间窗口内统计：
 
   * `_tick` 运行了多少次；
-  * `frameChanged` 发出了多少次；
+  * `frameAdvanced` 发出了多少次（它携带推进了的 id）；
   * 其中有多少次 tick 完全没有帧推进（纯浪费）。
 
-只要帧延迟长于 tick 间隔，`frameChanged` 就必须严格少于 tick 次数，且绝不能超过真实推进的次数。
+只要帧延迟长于 tick 间隔，`frameAdvanced` 就必须严格少于 tick 次数，且绝不能超过真实推进的次数。
 """
 import os
 import sys
@@ -71,8 +71,8 @@ def main():
     # wrapping it raises instead of measuring anything.
     # 通过"连接"一个计数器来统计发出次数。`SignalInstance` 的 `emit` 是只读的，因此包装它会抛错
     # 而不是测量到任何东西。
-    animator.frameChanged.connect(lambda: counters.__setitem__("emits",
-                                                              counters["emits"] + 1))
+    animator.frameAdvanced.connect(lambda _ids: counters.__setitem__(
+        "emits", counters["emits"] + 1))
 
     def counting_tick():
         counters["ticks"] += 1
@@ -139,7 +139,7 @@ def main():
 
     print()
     print(f"ticks                     : {counters['ticks']}")
-    print(f"frameChanged emissions    : {counters['emits']}")
+    print(f"frameAdvanced emissions   : {counters['emits']}")
     print(f"ticks with no advance     : {counters['empty']}")
     print(f"emissions per tick        : "
           f"{counters['emits'] / max(1, counters['ticks']):.2f}")
@@ -169,7 +169,7 @@ def main():
             f"that changes nothing must not signal a repaint")
 
     if counters["emits"] == 0:
-        problems.append("frameChanged was never emitted, so nothing would animate at all")
+        problems.append("frameAdvanced was never emitted, so nothing would animate at all")
 
     print()
     if problems:

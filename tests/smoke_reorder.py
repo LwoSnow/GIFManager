@@ -60,7 +60,8 @@ def order_of(store, group_id):
 
 
 def main():
-    from PySide6.QtCore import QObject
+    from PySide6.QtCore import QObject, QPoint, Qt
+    from PySide6.QtTest import QTest
 
     problems = []
     from gifmanager.backend import MemorySettingsStore, create_backend
@@ -209,11 +210,43 @@ def main():
                         + page.property("cardGap") / 2,
                         page.property("gridMargin") + 4)
                     over_blank = page.cardAt(gap_point.x(), gap_point.y())
-                    print("cardAt(card)  :", over_card, "| cardAt(blank):", over_blank)
+                    # The name strip below the picture is blank for the arrange
+                    # gesture too; otherwise a full page of stickers still has
+                    # almost nowhere to right-click.
+                    # 图片下方的名称条对整理手势而言也是空白；否则整页表情包仍然几乎无处
+                    # 可右键。
+                    body_height = page.property("cardSize") * page.property("app") \
+                        .property("cardScale")
+                    name_point = grid.mapToItem(
+                        content,
+                        page.property("gridMargin") + body_height / 2,
+                        page.property("gridMargin") + body_height
+                        + page.property("nameHeight") / 2)
+                    over_name = page.cardAt(name_point.x(), name_point.y())
+                    print("cardAt(card)  :", over_card, "| cardAt(blank):", over_blank,
+                          "| cardAt(name):", over_name)
                     if not over_card:
                         problems.append("a point over a card was reported as blank space")
                     if over_blank:
                         problems.append("a point in blank space was reported as a card")
+                    if over_name:
+                        problems.append(
+                            "the name strip below a card was reported as a card")
+                    if not page.blankMenuAllowed(name_point.x(), name_point.y()):
+                        problems.append(
+                            "the arrange menu is not allowed on the name strip")
+                    # Delivery, not just the predicate: a real right-click on the
+                    # name strip must actually open the arrange menu.
+                    # 投递而非仅判定：在名称条上真实右键必须真的打开整理菜单。
+                    QTest.mouseClick(
+                        window, Qt.RightButton, Qt.NoModifier,
+                        QPoint(int(name_point.x()), int(name_point.y())))
+                    pump(0.4)
+                    if not blank_menu.property("visible"):
+                        problems.append(
+                            "right-clicking the name strip did not open the arrange menu")
+                    blank_menu.setProperty("visible", False)
+                    pump(0.2)
 
                 # ---- the insert/swap RULE, at known coordinates -----------------
                 # ---- 插入/交换规则，在已知坐标上 -------------------------------
@@ -418,16 +451,19 @@ def main():
                               "| at:", ghost.property("x"), ghost.property("y"))
                         if not ghost.property("visible"):
                             problems.append("the drag ghost did not appear during a drag")
-                        if (ghost.property("width"), ghost.property("height")) != (96, 120):
+                        if (ghost.property("width"), ghost.property("height")) != (96, 96):
                             problems.append(
-                                "the drag ghost did not take the card's size")
+                                "the drag ghost did not fit the sticker's aspect inside "
+                                "the card slot")
                         # Centred on the scene point, in the page's own coordinates.
                         # 以场景坐标为中心，换算到页面自身坐标系。
                         scene = window.contentItem()
                         centre = scene.mapFromItem(window.findChild(QObject, "libraryPage"),
                                                   0, 0)
-                        expected_x = 300 - centre.x() - 96 / 2
-                        expected_y = 260 - centre.y() - 120 / 2
+                        ghost_width = float(ghost.property("width"))
+                        ghost_height = float(ghost.property("height"))
+                        expected_x = 300 - centre.x() - ghost_width / 2
+                        expected_y = 260 - centre.y() - ghost_height / 2
                         if (abs(ghost.property("x") - expected_x) > 2
                                 or abs(ghost.property("y") - expected_y) > 2):
                             problems.append(

@@ -67,9 +67,10 @@ strip = "symbols"
 
 # `panic = "unwind"` (the default) is deliberate and must NOT be changed to
 # `abort`: an `abort` inside a library loaded into a Python process kills the
-# interpreter with no traceback and no chance to fall back. Each exported
-# function wraps its body in `catch_unwind`, so a panic becomes a normal error
-# the Python side can log and recover from.
+# interpreter with no traceback and no chance to fall back. The decoding entry points
+# (`gifmanager_decode_gif`, `gifmanager_decode_thumbnail`) wrap their bodies in
+# `catch_unwind`, so a panic there becomes a normal error the Python side can log
+# and recover from; the trivial accessors cannot panic while reading a field.
 #
 # `panic = "unwind"`（默认值）是刻意的，绝不可改为 `abort`：在被加载进 Python
 # 进程的库里 `abort` 会杀死解释器，既没有回溯也无法回退。每个导出函数都用

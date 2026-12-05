@@ -123,13 +123,17 @@ Item {
                 Layout.alignment: Qt.AlignHCenter
                 // The version and the platform on one line: the platform is worth stating,
                 // because half this application's behaviour is platform-dependent.
+                // `platformLabel` (not `platformName`): the raw key is `win32` even on a
+                // 64-bit Windows process, which read as a 32-bit build.
                 // 版本与平台在同一行：平台值得说明，因为本应用一半的行为都与平台相关。
+                // 用 `platformLabel` 而不是 `platformName`：64 位 Windows 进程的原始键同样是
+                // `win32`，直接显示会被读成 32 位构建。
                 text: {
                     if (!page.app)
                         return ""
                     return "v" + page.app.version
-                           + (page.app.platformName
-                              ? "   \u00b7   " + page.app.platformName : "")
+                           + (page.app.platformLabel
+                              ? "   \u00b7   " + page.app.platformLabel : "")
                 }
                 color: theme.textMuted
                 font.pixelSize: theme.fontSizeBody
@@ -274,7 +278,7 @@ Item {
                     // line up instead of drifting.
                     // 等宽字体族，因为那正是让该块读起来像代码而不是正文的原因——也因为这样许可自身
                     // 的换行会对齐而不会漂移。
-                    font.family: "Consolas, Menlo, DejaVu Sans Mono, monospace"
+                    font.family: theme.monoFontFamily
                     font.pixelSize: theme.fontSizeSmall
                     selectionColor: theme.uiColors.selected
                     selectedTextColor: theme.uiColors.selectedForeground

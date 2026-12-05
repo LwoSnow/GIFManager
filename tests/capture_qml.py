@@ -106,6 +106,9 @@ def main(argv):
     theme_name = "dark"
     count = 24
     as_text = False
+    as_convert = False
+    as_settings = False
+    as_search = ""
     for index, argument in enumerate(argv):
         if argument == "--theme" and index + 1 < len(argv):
             theme_name = argv[index + 1]
@@ -113,6 +116,12 @@ def main(argv):
             count = int(argv[index + 1])
         if argument == "--text":
             as_text = True
+        if argument == "--convert":
+            as_convert = True
+        if argument == "--settings":
+            as_settings = True
+        if argument == "--search" and index + 1 < len(argv):
+            as_search = argv[index + 1]
 
     from PySide6.QtWidgets import QApplication
 
@@ -160,6 +169,11 @@ def main(argv):
         window.setWidth(WINDOW_WIDTH)
         window.setHeight(WINDOW_HEIGHT)
         window.setVisible(True)
+        if as_search:
+            # Drive the search through the bridge, exactly as typing does.
+            # 经桥驱动搜索，与键入完全一致。
+            bridge.setKeyword(as_search)
+            application.processEvents()
         # Let the grid lay out, the thumbnails decode, and the animator settle. A single
         # `processEvents` is not enough: the image provider decodes on a worker thread, so
         # cards would still be blank.
@@ -171,6 +185,86 @@ def main(argv):
         while time.monotonic() < deadline:
             application.processEvents()
             time.sleep(0.05)
+
+        if as_convert:
+            # Open the conversion dialog by its object name. This is the only way to
+            # exercise its bindings (progress text, button visibility) without a
+            # human clicking the tray menu; a binding error would print an engine
+            # warning and the capture would show the broken layout.
+            # 通过对象名打开转换对话框。这是在不需人工点击托盘菜单的情况下验证其绑定
+            #（进度文字、按钮可见性）的唯一办法；绑定错误会打印引擎警告，截图也会显示
+            # 坏掉的布局。
+            from PySide6.QtCore import QObject
+
+            dialog = window.findChild(QObject, "convertDialog")
+            if dialog is None:
+                print("CAPTURE FAILED: convertDialog was not found")
+                return 1
+            dialog.setProperty("visible", True)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                application.processEvents()
+                time.sleep(0.05)
+
+        if as_settings:
+            # Open the settings window on the performance category, which is where
+            # the GPU rows live. This exercises the info/action delegates and the
+            # dynamic "preferred GPU" choices without a human click.
+            # 在"性能"分类打开设置窗口，GPU 行就在那里。这样无需人工点击即可验证信息/动作
+            # 委托与动态"优先使用的 GPU"选项。
+            from PySide6.QtCore import QObject
+
+            # Settings is lazy-loaded now: activate the Loader, then wait for the
+            # window object to exist before grabbing it.
+            # 设置窗口现在是惰性加载：激活 Loader，等窗口对象出现后再抓取。
+            loader = window.findChild(QObject, "settingsLoader")
+            if loader is not None and not loader.property("active"):
+                loader.setProperty("active", True)
+            deadline = time.monotonic() + 2.0
+            settings_window = None
+            while time.monotonic() < deadline:
+                application.processEvents()
+                settings_window = window.findChild(QObject, "settingsWindow")
+                if settings_window is not None:
+                    break
+                time.sleep(0.05)
+            if settings_window is None:
+                print("CAPTURE FAILED: settingsWindow was not found")
+                return 1
+            # The Loader's `onLoaded` already opens it; there is no `open()` slot
+            # on the QML window itself.
+            # Loader 的 `onLoaded` 已经打开它；QML 窗口本身没有 `open()` 槽。
+            settings_window.setProperty("visible", True)
+            application.processEvents()
+            # The category index must be set AFTER `open()`: opening reloads the
+            # settings model, which resets the category to the first one while the
+            # navigation index stays where it was - the two disagree, and the page
+            # renders the general rows.
+            # 分类索引必须在 `open()` "之后"设置：打开会重载设置模型，把分类重置为第一个，
+            # 而导航索引留在原处——两者不一致，页面渲染的是通用行。
+            categories = settings_window.property("categoryIds")
+            if hasattr(categories, "toVariant"):
+                categories = categories.toVariant()
+            categories = list(categories or [])
+            if "performance" in categories:
+                settings_window.setProperty("categoryIndex",
+                                            categories.index("performance"))
+            # The nav CLICK is what calls `setCategory`; setting the index alone only
+            # moves the highlight. Drive the model directly, as a click would.
+            # 导航"点击"才会调用 `setCategory`；只设索引只会移动高亮。像点击那样直接驱动
+            # 模型。
+            bridge_object = settings_window.property("app")
+            if bridge_object is not None:
+                model = bridge_object.property("settings")
+                if model is not None and hasattr(model, "setCategory"):
+                    model.setCategory("performance")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                application.processEvents()
+                time.sleep(0.05)
+            print("settings visible:", settings_window.isVisible(),
+                  "size:", settings_window.width(), settings_window.height())
+            window = settings_window
 
         pixmap = window.grabWindow()
         if pixmap.isNull():

@@ -201,23 +201,45 @@ class GroupRepository:
 
     def delete_group(self, group_id):
         # Delete a group, its rows and its folder. Refuses builtin groups.
+        #
+        # # Why the rows go first
+        #
+        # The folder used to be removed BEFORE the rows, and the result of
+        # `remove_dir_retry` was ignored. A file held open by a thumbnail decode
+        # therefore left the folder on disk (one retry round, then a
+        # `rmtree(ignore_errors=True)` silently keeping the files) while the rows
+        # were deleted anyway - the whole folder became permanent orphans. The
+        # reverse order is strictly safer: rows are the source of truth, so
+        # removing them first means a failure can only leave unreferenced files,
+        # never cards pointing at deleted pictures.
         # 删除分组、其行与目录。内置分组拒绝删除。
+        #
+        # # 为什么先删行
+        #
+        # 目录过去在行"之前"被删除，且 `remove_dir_retry` 的返回值被忽略。于是被缩略图
+        # 解码占用的文件会让目录留在磁盘上（一轮重试后 `rmtree(ignore_errors=True)`
+        # 静默保留文件），而行照样被删——整个目录成为永久孤儿。反过来严格更安全：行是
+        # 事实来源，先删行意味着失败最多留下无人引用的文件，而绝不会留下指向已删图片的
+        # 卡片。
         old = self.get_group(group_id)
         if not old or old["is_builtin"]:
             return False
-        if old["type"] == schema.TYPE_IMAGE:
-            group_dir = os.path.join(self._emojis_dir, old["name"])
-            if os.path.isdir(group_dir):
-                # Retries because a thumbnail decode or GIF playback teardown
-                # may hold a file open for a few hundred milliseconds, which
-                # used to leave the group half-deleted.
-                # 重试：缩略图解码或 GIF 播放收尾可能占用文件数百毫秒，此前会导致
-                # 分组删除到一半。
-                file_ops.remove_dir_retry(group_dir)
         self._conn.execute("DELETE FROM emojis WHERE group_id=?", (group_id,))
         self._conn.execute("DELETE FROM groups WHERE id=?", (group_id,))
         self._commit()
         self._invalidate_group_cache()
+        if old["type"] == schema.TYPE_IMAGE:
+            group_dir = os.path.join(self._emojis_dir, old["name"])
+            if os.path.isdir(group_dir) and not file_ops.remove_dir_retry(group_dir):
+                # Retries because a thumbnail decode or GIF playback teardown may
+                # hold a file open for a few hundred milliseconds. If even that
+                # fails the group is already gone from the database, so this is a
+                # logged disk-space leak rather than a data-integrity problem.
+                # 重试：缩略图解码或 GIF 播放收尾可能占用文件数百毫秒。若仍失败，
+                # 该分组在数据库中已不存在，因此这只是被记录的磁盘空间泄漏，而不是数据
+                # 完整性问题。
+                log.warning("delete_group: rows removed but the folder %s could not be"
+                            " deleted; the files are now unreferenced", group_dir)
         return True
 
     def count_groups(self):
