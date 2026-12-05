@@ -94,7 +94,6 @@ macOS 后端是存在的，但一次都没跑过：CI 没有，人工也没有�
 | 任意 Linux | `GIFManager-<版本>-linux-x86_64.AppImage` | `chmod +x` 后直接运行 |
 | 任意 Linux | `GIFManager-<版本>-linux-x86_64.bin` | 自解压安装器，`--help` 看选项 |
 | Arch | `gifmanager-<版本>-1-x86_64.pkg.tar.zst` | `sudo pacman -U` |
-| Flatpak | `GIFManager-<版本>-x86_64.flatpak` | `flatpak install ./GIFManager-*.flatpak` —— *实验性，仅在主动要求时构建* |
 
 从源码跑只需要虚拟环境、一个 requirements 文件和一个入口：
 
