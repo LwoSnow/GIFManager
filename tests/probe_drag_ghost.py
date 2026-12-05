@@ -130,6 +130,23 @@ def main():
             first_path = backend.store.emoji_filepath(rows[0])
             first_url = QUrl.fromLocalFile(first_path).toString()
 
+            # A failed native hand-off must NOT clear the in-scene drag. This is
+            # the "card detaches at the window edge" regression: one early return
+            # from startFileDrag used to kill dragStickerId before the failure was
+            # known, leaving no release and no recovery.
+            # 原生交接失败绝不能清掉场景内拖拽。这正是"卡片在窗口边缘脱离"的回归：
+            # startFileDrag 提前返回一次就会在失败已知之前杀掉 dragStickerId，既没有
+            # release 也无法恢复。
+            page.setProperty("dragStickerId", 99999999)
+            started = page.maybeStartExternalDrag(-1000, -1000)
+            if started or page.property("dragStickerId") != 99999999:
+                problems.append(
+                    "a failed external hand-off cleared the in-scene drag")
+            if page.property("externalDragInProgress"):
+                problems.append(
+                    "externalDragInProgress stayed set after a failed hand-off")
+            page.setProperty("dragStickerId", -1)
+
             # ---- real mouse gesture (exercises the dragStarted handler) ----
             # ---- 真实鼠标手势（真正执行 dragStarted 处理器） ----------------
             from PySide6.QtCore import QPoint

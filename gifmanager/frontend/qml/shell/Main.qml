@@ -804,10 +804,6 @@ ApplicationWindow {
                 importDialog.open()
                 return
             }
-            if (kind === "update") {
-                updateDialog.openWithCheck(false)
-                return
-            }
             if (kind === "convertLibrary") {
                 convertDialog.open()
                 return
@@ -838,12 +834,9 @@ ApplicationWindow {
             messageDialog.standardButtons = Dialog.Ok
             messageDialog.open()
         }
-        // A manual "check for updates" (tray menu, About page, or a clicked balloon)
-        // always checks; the cached result is not replayed.
-        // 手动"检查更新"（托盘菜单、关于页或点击气泡）总是发起检查，不重放缓存结果。
-        function onUpdateRequested() {
-            updateDialog.openManual()
-        }
+        // A manual "check for updates" now lives entirely on the About page; the
+        // old `updateRequested` signal and modal dialog were removed.
+        // 手动"检查更新"现在完全位于关于页；旧的 `updateRequested` 信号与模态对话框已移除。
     }
 
     // The edit bar's delete: one confirmation for the whole selection. The card
@@ -917,11 +910,6 @@ ApplicationWindow {
 
     TextStickerDialog {
         id: textDialog
-        app: bridge
-    }
-
-    UpdateDialog {
-        id: updateDialog
         app: bridge
     }
 

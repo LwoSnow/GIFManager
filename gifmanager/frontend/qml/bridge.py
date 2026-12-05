@@ -219,12 +219,6 @@ class BackendBridge(QObject):
     # 转发贴纸模型的计数变更，使由已加载行导出的属性（瀑布流列数）拥有会在切换分组时
     # 触发的 notify 信号——`libraryChanged` 在那里不触发。
     stickerCountChanged = Signal()
-    # "Open the update dialog", requested by the tray menu or the About page. A signal
-    # rather than a direct call because the dialog belongs to QML: the bridge decides
-    # that an update UI is wanted, the root object decides how to present it.
-    # "打开更新对话框"，由托盘菜单或关于页请求。用信号而不是直接调用，因为对话框属于 QML：
-    # 桥决定"需要更新界面"，根对象决定如何呈现它。
-    updateRequested = Signal()
     # A global Alt+wheel notch, forwarded from the platform's low-level hook. It is a
     # signal because the hook fires on its own thread and Qt must queue it back to the
     # GUI thread before any QML property is touched.
@@ -343,7 +337,6 @@ class BackendBridge(QObject):
         self._tray.settingsRequested.connect(self.openSettingsRequested)
         self._tray.quitRequested.connect(self.quit)
         self._tray.copyRequested.connect(self.copySelectionRequested)
-        self._tray.updateRequested.connect(self.checkForUpdates)
         self.hotkey = HotkeyService(adapter.backend, parent=self)
         self.hotkey.pressed.connect(self.toggleWindowRequested)
 
@@ -374,9 +367,8 @@ class BackendBridge(QObject):
             platform_key = platform_layer.current().key
         except Exception:
             log.exception("bridge: cannot resolve the platform key")
-        self.updater = UpdateService(adapter.backend, platform_key, parent=self)
-        self.updater.updateFound.connect(self._on_update_available)
-        self.updater.start()
+        self._updater = UpdateService(adapter.backend, platform_key, parent=self)
+        self._updater.start()
         # A notch of the global Alt+wheel, delivered on the GUI thread by the queued
         # signal connection.
         # 一次全局 Alt+滚轮，经队列信号连接在 GUI 线程上投递。
@@ -465,6 +457,11 @@ class BackendBridge(QObject):
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
+        # The QML window is about to go away; any later slot that touches it
+        # (notably a drag-out during teardown) must not see a deleted pointer.
+        # QML 窗口即将消失；之后任何触碰它的槽（尤其是退出期间的拖出）都不能看到已删除
+        # 的指针。
+        self._window = None
 
     @Slot("QVariant")
     def attach_window(self, window):
@@ -2437,8 +2434,52 @@ class BackendBridge(QObject):
         name = str(row.get("original_name") or row.get("text_content") or "")
         return self._t("copied_msg", mode=self._t(mode_key), name=name)
 
+    def _live_window(self, candidate=None):
+        # A QML window can be destroyed while a Python slot still holds it; PySide
+        # then raises RuntimeError on any attribute use. `shiboken6.isValid` is the
+        # supported probe, with a defensive fallback for builds that do not ship
+        # the helper. `candidate` comes from the QML call itself, so a stale
+        # `_window` reference is not the only source of truth.
+        # QML 窗口可能在 Python 槽仍持有它时被销毁；随后任何属性访问都会抛
+        # RuntimeError。`shiboken6.isValid` 是受支持的探测，另加一个对未提供该
+        # helper 的构建的防御性回退。`candidate` 来自 QML 调用自身，因此失效的
+        # `_window` 引用不是唯一的事实来源。
+        windows = [item for item in (candidate, self._window) if item is not None]
+        # Last-resort fallback: a top-level window can still be alive when both
+        # stored wrappers have gone stale. This is what keeps a drag-out working
+        # after a long scroll/reload sequence that invalidated `_window`.
+        # 最后回退：即使两个存储的包装对象都已失效，顶层窗口本身仍可能存活。这正是
+        # 长距离滚动/重载序列让 `_window` 失效后拖出仍能工作的保证。
+        try:
+            from PySide6.QtGui import QGuiApplication
+
+            for top_level in QGuiApplication.topLevelWindows():
+                if top_level not in windows:
+                    windows.append(top_level)
+        except Exception:
+            pass
+        for window in windows:
+            try:
+                import shiboken6
+
+                if not shiboken6.isValid(window):
+                    continue
+                self._window = window
+                return window
+            except Exception:
+                pass
+            try:
+                window.isVisible()
+                self._window = window
+                return window
+            except RuntimeError:
+                continue
+        self._window = None
+        return None
+
     @Slot(int, result=bool)
-    def startFileDrag(self, sticker_id):
+    @Slot(int, "QVariant", result=bool)
+    def startFileDrag(self, sticker_id, window=None):
         # Drag a sticker OUT of the window as a real file.
         #
         # The original attached a file URL to a `QDrag` on the card, so the sticker
@@ -2462,21 +2503,40 @@ class BackendBridge(QObject):
         # 不得期待之后还有鼠标事件。
         row = self._stickers.rowById(sticker_id)
         if not row:
+            log.warning("drag: sticker %s is no longer in the model", sticker_id)
             return False
         path = self._adapter.backend.store.emoji_filepath(row)
-        window = self._window
-        if not path or window is None:
+        window = self._live_window(window)
+        if not path:
+            log.warning("drag: sticker %s has no file path", sticker_id)
+            return False
+        if window is None:
+            log.warning("drag: no live QML window for sticker %s", sticker_id)
             return False
         from PySide6.QtCore import QMimeData, QSize, QUrl
         from PySide6.QtGui import QDrag, QImageReader, QPixmap
 
         mime = QMimeData()
         mime.setUrls([QUrl.fromLocalFile(path)])
-        # Plain text as well: a target that does not accept files can still receive
-        # something meaningful instead of silently rejecting the drop.
-        # 同时附带纯文本：不接受文件的目标仍能拿到有意义的内容，而不是静默拒绝这次放置。
-        mime.setText(row.get("original_name") or path)
-        drag = QDrag(window)
+        # No text payload at all. The URL is enough for a file drop, and a text
+        # payload made some platforms paint a second, textual drag card - the
+        # redundant "copy file path" card the user asked to remove.
+        # 完全不带文本载荷。文件放置只需要 URL；文本载荷会让部分平台额外画出一张文字
+        # 拖拽卡片——正是用户要求删除的多余"复制文件路径"卡片。
+        mime.setText("")
+        try:
+            drag = QDrag(window)
+        except RuntimeError:
+            # The QML window was destroyed between the drag start and this call
+            # (teardown/quit). Forget the stale reference instead of raising into
+            # the QML handler, which surfaced as "Internal C++ object already
+            # deleted" and left the gesture dead.
+            # QML 窗口在拖拽开始与此调用之间被销毁（退出/拆除）。遗忘失效引用，而不是
+            # 把异常抛进 QML 处理器——那会显示为 "Internal C++ object already deleted"
+            # 并让手势死掉。
+            log.warning("drag: the QML window is gone; native drag skipped")
+            self._window = None
+            return False
         drag.setMimeData(mime)
         # The OS drag image is what the user sees once the pointer leaves the
         # window. Without a pixmap Windows shows a generic file icon, which makes
@@ -2884,6 +2944,40 @@ class BackendBridge(QObject):
     # 落在目标旁边：同一列的两张卡片在转置后的网格里处于不同的行——这正是重排结果总是落在用户并未指向的位置
     # 的原因。前端知道真实的（视觉）顺序与列数，因此交出完整的新序列，由存储层按轮转写回——转置回来恰好就是
     # 那个序列。
+
+    @Slot(int, int, bool, result="QVariantMap")
+    def reorderStickerVertical(self, sticker_id, target_sticker_id, after):
+        # Vertical (column-direction) insertion: put the card at the target's
+        # (column, position+offset), not at target+1 in the ROW-major list.
+        #
+        # `reorderSticker` moved one slot in the visual row order, so dropping on
+        # the TOP/BOTTOM edge inserted into the NEXT COLUMN of the same row - the
+        # reported "vertical insert still behaves like row insert".
+        # 纵向（列方向）插入：把卡片放到目标的（列, 位置+偏移），而不是行主序列表的
+        # target+1。
+        #
+        # `reorderSticker` 在视觉行序中挪一格，因此在卡片上/下边缘放置会插进同一行的
+        # 下一列——这正是被报告的"纵向插入仍按行插入"。
+        if sticker_id == target_sticker_id:
+            return {"ok": False, "messageKey": "reorder_same",
+                    "message": self.tr("reorder_same")}
+        dragged = self._stickers.rowById(sticker_id)
+        target = self._stickers.rowById(target_sticker_id)
+        if not dragged or not target:
+            return {"ok": False, "messageKey": "sticker_missing",
+                    "message": self.tr("sticker_missing")}
+        if dragged.get("group_id") != target.get("group_id"):
+            return {"ok": False, "messageKey": "reorder_cross_group",
+                    "message": self.tr("reorder_cross_group")}
+        moved = self._adapter.backend.store.set_emoji_column_beside(
+            sticker_id, target_sticker_id, after)
+        if not moved:
+            return {"ok": False, "messageKey": "reorder_failed",
+                    "message": self.tr("reorder_failed")}
+        self._adapter.notify_library_changed()
+        return {"ok": True, "messageKey": "reorder_done",
+                "message": self.tr("reorder_done"),
+                "target": int(target_sticker_id), "after": bool(after)}
 
     @Slot(int, int, int, result="QVariantMap")
     def reorderSticker(self, sticker_id, target_sticker_id, columns):
@@ -3726,9 +3820,29 @@ class BackendBridge(QObject):
                         return text
             except OSError:
                 continue
-        return ("MIT License\n\nCopyright (c) 2026 LwoSnow\n\n"
-                "本软件按 MIT 许可发布 / "
-                "This software is released under the MIT License.")
+        return "\n".join([
+            "MIT License",
+            "",
+            "Copyright (c) 2026 LwoSnow",
+            "",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            'of this software and associated documentation files (the "Software"), to deal',
+            "in the Software without restriction, including without limitation the rights",
+            "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+            "copies of the Software, and to permit persons to whom the Software is",
+            "furnished to do so, subject to the following conditions:",
+            "",
+            "The above copyright notice and this permission notice shall be included in all",
+            "copies or substantial portions of the Software.",
+            "",
+            'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+            "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
+            "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
+            "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
+            "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
+            "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
+            "SOFTWARE.",
+        ])
 
     @Property(str, constant=True)
     def version(self):
@@ -3936,29 +4050,34 @@ class BackendBridge(QObject):
         else:
             self._emit_status(self._t("gpu_adapters_none"), STATUS_LONG_MS)
 
+    @Property(QObject, constant=True)
+    def updater(self):
+        # Exposed as a QML property. A plain Python attribute (`self.updater`) is
+        # NOT automatically visible to QML, which is why `app.updater` evaluated
+        # to undefined and the About page could not bind to its state.
+        # 作为 QML 属性暴露。普通 Python 属性（`self.updater`）不会自动对 QML 可见，
+        # 这正是 `app.updater` 求值为 undefined、关于页无法绑定其状态的原因。
+        return getattr(self, "_updater", None)
+
+    @Slot(str)
+    def logDrag(self, message):
+        # QML cannot write to this application's log directly; this narrow slot
+        # makes drag aborts and OS hand-offs visible in the runtime log instead of
+        # leaving "the drag sometimes does nothing" with no evidence.
+        # QML 无法直接写入本应用的日志；这个窄槽让拖拽中止与系统交接出现在运行日志里，
+        # 而不是让"拖拽有时没反应"毫无证据。
+        log.info("drag: %s", str(message))
+
     @Slot()
     def checkForUpdates(self):
-        # Manual "check for updates", requested from the tray menu or the About page.
-        # The dialog performs the check itself; the bridge only says "show it".
-        # 手动的"检查更新"，由托盘菜单或关于页请求。检查由对话框自己完成，桥只说"显示它"。
-        self.updateRequested.emit()
-
-    def _on_update_available(self, result):
-        # A newer release was found. If the window is hidden the user would otherwise
-        # never see the update dialog, so the tray says it out loud - exactly what the
-        # original project's balloon did.
-        # 发现了更新的版本。若窗口是隐藏的，用户否则永远看不到更新对话框，因此由托盘说出来
-        # ——正是原项目气泡所做的事。
-        tray = getattr(self, "_tray", None)
-        version_text = str((result or {}).get("latest") or "")
-        message = self._t("update_bubble_msg", version=version_text)
-        if tray is not None and tray.available:
-            try:
-                tray.showMessage(message, 6000)
-                return
-            except Exception:
-                log.exception("update: the tray balloon failed")
-        self._emit_status(message, STATUS_LONG_MS)
+        # Manual "check for updates" from the About page. The About page binds
+        # directly to `updater`, so this slot is a thin convenience for any other
+        # QML caller; there is no modal dialog to raise any more.
+        # 关于页的手动"检查更新"。关于页直接绑定 `updater`，因此本槽只是供其他 QML
+        # 调用方使用的便捷入口；已经没有需要抬起的模态对话框。
+        updater = getattr(self, "updater", None)
+        if updater is not None:
+            updater.check(True)
 
     @Slot()
     def importStickers(self):

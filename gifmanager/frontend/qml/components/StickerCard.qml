@@ -66,6 +66,11 @@ Item {
     // 拖拽排序输入：仅当当前视图允许重排（某个分组、无搜索过滤）时，卡片才是放置
     // 目标；被拖拽的卡片自身绝不是。
     property bool reorderEnabled: false
+    // A broader gate than `reorderEnabled`: the All view allows picking a card up
+    // as a floating preview even though it forbids reordering.
+    // 比 `reorderEnabled` 更宽的门："全部"视图允许把卡片拿起来作悬浮预览，尽管它禁止
+    // 重排。
+    property bool dragEnabled: false
     property int dragStickerId: -1
     // The delegate item this card moves while dragging (handed over by the
     // delegate so the drag follows the cursor).
@@ -627,7 +632,7 @@ Item {
                 }
                 return
             }
-            if (!card.reorderEnabled)
+            if (!card.dragEnabled)
                 return
             if (!dragging) {
                 if (Math.abs(dx) + Math.abs(dy) <= 10)

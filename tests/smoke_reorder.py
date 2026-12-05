@@ -311,6 +311,37 @@ def main():
                     if below[0] != "insert" or below[1] != count - 1 or below[2] is not True:
                         problems.append(f"past the last card should insert at the end, got {below}")
 
+                    # A vertical edge must insert INTO THE TARGET'S COLUMN, not one
+                    # slot later in the row-major list. The old bridge did the latter,
+                    # so "below card 0" landed in the next column of the same row.
+                    # 纵向边缘必须插入"目标所在列"，而不是行主序列表的下一格。旧桥做的是
+                    # 后者，于是"卡片 0 下方"落到了同一行的下一列。
+                    if page.property("allView") is not True and count >= 2:
+                        target_row = page.property("app").property(
+                            "stickers").row(0)
+                        dragged_row = page.property("app").property(
+                            "stickers").row(count - 1)
+                        target_id = target_row["id"]
+                        dragged_id = dragged_row["id"]
+                        page.setProperty("dragStickerId", dragged_id)
+                        page.setProperty("dropIndex", 0)
+                        page.setProperty("dropAfter", True)
+                        page.setProperty("dropVertical", True)
+                        page.setProperty("dropMode", "insert")
+                        page.finishDrag()
+                        target_now = backend.store.get_emoji(target_id)
+                        dragged_now = backend.store.get_emoji(dragged_id)
+                        print("vertical insert: target col/order",
+                              target_now["col_index"], target_now["sort_order"],
+                              "dragged col/order",
+                              dragged_now["col_index"], dragged_now["sort_order"])
+                        if dragged_now["col_index"] != target_now["col_index"]:
+                            problems.append(
+                                "a vertical insert did not stay in the target column")
+                        if dragged_now["sort_order"] != target_now["sort_order"] + 1:
+                            problems.append(
+                                "a vertical insert did not land directly below the target")
+
                 # ---- the blank-space decision the gesture uses --------------------
                 # ---- 手势使用的"空白处"判定 ---------------------------------------
                 from PySide6.QtCore import QPointF

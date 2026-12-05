@@ -207,6 +207,33 @@ class OrderingRepository:
         self._commit()
         return True
 
+    def set_emoji_column_beside(self, emoji_id, target_id, after):
+        # Insert one card directly above/below a target in the TARGET's column.
+        #
+        # The target's `sort_order` is not a stable insertion index once the dragged
+        # card is removed from the same column: that removal shifts every row below
+        # it by one. Reading the column's real order and locating the target there
+        # is the only index that keeps "below the target" true for same-column
+        # drags.
+        # 把一张卡插到目标所在列的紧邻上/下方。
+        #
+        # 一旦从同一列移除被拖卡片，目标的 `sort_order` 就不再是稳定的插入索引：
+        # 它下面的每一行都会上移一格。读取该列的真实顺序并在其中定位目标，才是让
+        # "目标下方"在同列拖拽中也成立的唯一索引。
+        row = self._conn.execute(
+            "SELECT group_id FROM emojis WHERE id=?", (emoji_id,)).fetchone()
+        target = self._conn.execute(
+            "SELECT group_id, col_index FROM emojis WHERE id=?", (target_id,)).fetchone()
+        if not row or not target or row[0] != target[0]:
+            return False
+        group_id, target_col = target[0], target[1]
+        ids = [item for item in self._column_ids(group_id, target_col)
+               if item != emoji_id]
+        if target_id not in ids:
+            return False
+        index = ids.index(target_id) + (1 if after else 0)
+        return self.set_emoji_column(emoji_id, target_col, index)
+
     def swap_emoji_columns(self, emoji_a, emoji_b):
         # Swap two cards' column and position (drag onto the middle of a card).
         # Refuses cards in different groups, which would corrupt both layouts.

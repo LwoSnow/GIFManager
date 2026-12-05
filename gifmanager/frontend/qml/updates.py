@@ -173,6 +173,15 @@ class UpdateService(QObject):
     def total(self):
         return self._total
 
+    @Property(int, notify=stateChanged)
+    def size(self):
+        # The manifest's declared download size before a transfer starts; the
+        # About page shows it in "new version available" without waiting for the
+        # first progress callback.
+        # 传输开始前清单声明的下载大小；关于页在"发现新版本"时即可显示，无需等待首次
+        # 进度回调。
+        return int(self._info.get("size") or 0)
+
     @Property(float, notify=stateChanged)
     def fraction(self):
         if not self._total:

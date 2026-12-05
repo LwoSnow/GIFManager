@@ -99,6 +99,17 @@ if os.path.isfile(_update_key):
 else:
     raise SystemExit("GIFManagerQml.spec: resources/update_signing_key.pem is missing")
 
+# The licence text is part of the About page, not just distribution metadata.
+# Without it a frozen build falls back to a short summary instead of the full MIT
+# text.
+# 许可文本是"关于"页的一部分，而非仅分发元数据。缺少它时冻结构建会回退到简短摘要，
+# 而不是完整的 MIT 文本。
+_license = os.path.join(ROOT, "LICENSE")
+if os.path.isfile(_license):
+    datas.append((_license, "resources"))
+else:
+    raise SystemExit("GIFManagerQml.spec: LICENSE is missing")
+
 # ffmpeg is NOT bundled. Animated WebP/APNG and MJPEG are converted by the
 # built-in Pillow path, so shipping the whole ffmpeg toolchain only bloated the
 # installer for users who never needed it. An external ffmpeg remains an

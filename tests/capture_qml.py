@@ -108,6 +108,7 @@ def main(argv):
     as_text = False
     as_convert = False
     as_settings = False
+    as_about = False
     as_search = ""
     for index, argument in enumerate(argv):
         if argument == "--theme" and index + 1 < len(argv):
@@ -120,6 +121,9 @@ def main(argv):
             as_convert = True
         if argument == "--settings":
             as_settings = True
+        if argument == "--about":
+            as_settings = True
+            as_about = True
         if argument == "--search" and index + 1 < len(argv):
             as_search = argv[index + 1]
 
@@ -246,7 +250,14 @@ def main(argv):
             if hasattr(categories, "toVariant"):
                 categories = categories.toVariant()
             categories = list(categories or [])
-            if "performance" in categories:
+            if as_about:
+                # "About" is the synthetic page appended after the schema
+                # categories; selecting its index is what a nav click does.
+                # "关于"是追加在 schema 分类后的合成页面；选中它的索引正是导航点击
+                # 所做的事。
+                settings_window.setProperty("categoryIndex",
+                                            len(categories) - 1)
+            elif "performance" in categories:
                 settings_window.setProperty("categoryIndex",
                                             categories.index("performance"))
             # The nav CLICK is what calls `setCategory`; setting the index alone only
@@ -254,7 +265,7 @@ def main(argv):
             # 导航"点击"才会调用 `setCategory`；只设索引只会移动高亮。像点击那样直接驱动
             # 模型。
             bridge_object = settings_window.property("app")
-            if bridge_object is not None:
+            if bridge_object is not None and not as_about:
                 model = bridge_object.property("settings")
                 if model is not None and hasattr(model, "setCategory"):
                     model.setCategory("performance")
@@ -262,6 +273,20 @@ def main(argv):
             while time.monotonic() < deadline:
                 application.processEvents()
                 time.sleep(0.05)
+            if as_about:
+                # Scroll the About page to its end, so the capture includes the
+                # complete licence rather than only its first two visible lines.
+                # 将关于页滚动到底部，使截图包含完整许可，而不是只显示前两行。
+                scroll = settings_window.findChild(QObject, "aboutScroll")
+                if scroll is not None:
+                    scroll.setProperty(
+                        "contentY",
+                        max(0.0, float(scroll.property("contentHeight"))
+                            - float(scroll.property("height"))))
+                    deadline = time.monotonic() + 0.5
+                    while time.monotonic() < deadline:
+                        application.processEvents()
+                        time.sleep(0.05)
             print("settings visible:", settings_window.isVisible(),
                   "size:", settings_window.width(), settings_window.height())
             window = settings_window

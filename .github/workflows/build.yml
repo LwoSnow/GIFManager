@@ -49,7 +49,7 @@ jobs:
     outputs:
       version: ${{ steps.read.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The single authority for the version is `gifmanager/__init__.py`. It is read with a regular
       # expression rather than imported: importing the package would pull in PySide6 on a runner that has
@@ -80,9 +80,9 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -158,9 +158,9 @@ jobs:
     needs: [version, verify]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -226,7 +226,7 @@ jobs:
           Copy-Item "dist/GIFManager-Setup-$version.exe" out\
           Get-ChildItem out | Select-Object Name, Length
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: windows
           path: out/*
@@ -238,9 +238,9 @@ jobs:
     needs: [version, verify]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -394,7 +394,7 @@ jobs:
 
       # `if: always()` so a late failure cannot cost the files that were already built.
       # `if: always()` 使后续失败不能再赔掉已经构建好的文件。
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: linux
@@ -426,7 +426,7 @@ jobs:
           pacman -Syu --noconfirm --needed git python python-pip base-devel \
             mesa libxkbcommon fontconfig dbus libxcb
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # A virtual environment, because Arch marks its system Python as externally managed and pip then
       # refuses to install into it.
@@ -469,7 +469,7 @@ jobs:
           cp "$WORK"/*.pkg.tar.zst .
           ls -l ./*.pkg.tar.zst
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: arch
           path: "*.pkg.tar.zst"
@@ -482,14 +482,14 @@ jobs:
     if: ${{ inputs.create_release }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The manifest/signing tools import `cryptography`. This job used to rely on the
       # runner's system python, so a release with an UPDATE_SIGNING_KEY secret failed at
       # the signature step on a runner whose python happened not to have it.
       # 清单/签名工具需要 `cryptography`。本任务过去依赖 runner 的系统 python，于是一次带
       # UPDATE_SIGNING_KEY 密钥的发布会在签名步骤上失败——只要那个 python 恰好没装它。
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -497,7 +497,7 @@ jobs:
         run: python -m pip install --upgrade pip cryptography
 
       - name: Download every artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
@@ -575,7 +575,7 @@ jobs:
       # the retry behaviour stay out of this file.
       # 用 `softprops/action-gh-release` 而不是直接调 API，使发布正文、标签与重试行为不必写进本文件。
       - name: Publish the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.version.outputs.version }}
           name: GIFManager ${{ needs.version.outputs.version }}

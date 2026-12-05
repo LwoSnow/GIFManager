@@ -95,7 +95,7 @@ packages = [
 "share/gifmanager/language" = ["resources/language/*.json"]
 "share/gifmanager/fonts" = ["resources/fonts/*.ttf"]
 "share/gifmanager/icons" = ["resources/icons/*"]
-"share/gifmanager" = ["resources/update_signing_key.pem"]
+"share/gifmanager" = ["LICENSE", "resources/update_signing_key.pem"]
 
 [tool.setuptools.exclude-package-data]
 "*" = ["__pycache__/*"]

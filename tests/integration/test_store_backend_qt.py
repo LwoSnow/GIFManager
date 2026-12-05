@@ -366,6 +366,36 @@ class OrderingRepositoryTests(unittest.TestCase):
             store.close()
             tmp.cleanup()
 
+    def test_column_beside_uses_the_target_column_order(self):
+        store, tmp = make_store()
+        try:
+            gid = self._populate(store, 4)
+            ids = [row["id"] for row in store.get_emojis_by_group(gid)]
+            store.set_visual_order(gid, ids, 2)
+            column = [row["id"] for row in store.get_emojis_by_group(gid)
+                      if row["col_index"] == 0]
+            self.assertGreaterEqual(len(column), 2)
+            first, second = column[0], column[1]
+
+            # Dragging the SECOND card above the FIRST must remove it from the
+            # column before locating the target; otherwise the target's old
+            # sort_order points one row too far.
+            # 把第二张拖到第一张上方时，必须先将其从列中移除再定位目标；否则目标的旧
+            # sort_order 会多指一行。
+            self.assertTrue(store.set_emoji_column_beside(second, first, False))
+            self.assertEqual(
+                [row["id"] for row in store.get_emojis_by_group(gid)
+                 if row["col_index"] == 0][0], second)
+
+            self.assertTrue(store.set_emoji_column_beside(second, first, True))
+            ordered = [row["id"] for row in store.get_emojis_by_group(gid)
+                       if row["col_index"] == 0]
+            self.assertEqual(ordered[0], first)
+            self.assertEqual(ordered[1], second)
+        finally:
+            store.close()
+            tmp.cleanup()
+
     def test_compact_text_columns_removes_gaps(self):
         store, tmp = make_store()
         try:

@@ -50,6 +50,67 @@ Item {
     readonly property int iconSize: 72
     readonly property int markSize: 18
 
+    // The update service, and the state the About page shows inline. The update UI
+    // used to live in a separate modal dialog opened by the tray or by this page;
+    // it now lives HERE, so "check for updates" never leaves the settings window.
+    // 更新服务，以及关于页内联显示的状态。更新界面过去在独立模态对话框里，由托盘或本页
+    // 打开；现在它就在这里，"检查更新"不再离开设置窗口。
+    readonly property var updater: (page.app === null || page.app === undefined)
+                                   ? null : page.app.updater
+    readonly property bool updateBusy: page.updater !== null
+                                       && page.updater.busy === true
+    readonly property bool updateAvailableNow: page.updater !== null
+                                               && page.updater.updateAvailable === true
+    readonly property bool updateDownloading: page.updater !== null
+                                              && page.updater.phase === "downloading"
+    readonly property bool updateStaged: page.updater !== null
+                                         && page.updater.staged === true
+    readonly property bool updateCanSelfInstall: page.updater !== null
+                                                 && page.updater.canSelfUpdate === true
+    readonly property bool updateError: page.updater !== null
+                                        && page.updater.error !== ""
+
+    function updateSizeText(bytes) {
+        var value = Number(bytes) || 0
+        if (value <= 0)
+            return ""
+        if (value < 1024 * 1024)
+            return Math.round(value / 1024) + " KiB"
+        return (value / (1024 * 1024)).toFixed(1) + " MiB"
+    }
+
+    function updateStatusText() {
+        if (page.updater === null)
+            return ""
+        var u = page.updater
+        var epoch = page.app.languageEpoch
+        if (u.phase === "checking")
+            return page.app.trE("update_checking", epoch)
+        if (u.phase === "downloading")
+            return page.app.trE("update_downloading_progress", epoch)
+        if (u.error !== "")
+            return page.app.trE("update_failed_prefix", epoch) + " " + u.error
+        if (u.updateAvailable === true)
+            return page.app.trArgsE(
+                "update_found",
+                JSON.stringify({version: u.latestVersion,
+                                size: page.updateSizeText(u.size)}),
+                epoch)
+        if (page.updateStaged)
+            return page.app.trE("update_ready", epoch)
+        if (u.checked === true)
+            return page.app.trE("update_latest", epoch)
+        return page.app.trE("update_not_checked", epoch)
+    }
+
+    Connections {
+        target: page.updater
+        function onActionFailed(reason) {
+            if (page.app)
+                page.app.showStatus(reason, 4000)
+        }
+    }
+
     // A `Flickable` with an explicitly sized `contentHeight`, NOT a `ScrollView`.
     //
     // The first version put a `ColumnLayout` inside a `ScrollView` and positioned it with `x`
@@ -71,6 +132,7 @@ Item {
     // `Flickable` 使契约显式：`contentHeight` 就是该列自身的隐式高度，因此滚动范围恰好等于内容。
     Flickable {
         id: flick
+        objectName: "aboutScroll"
         anchors.fill: parent
         clip: true
         contentWidth: width
@@ -139,6 +201,55 @@ Item {
                 font.pixelSize: theme.fontSizeBody
             }
 
+            // The update state, inline. `updateStatusText()` reads the updater's
+            // properties, so this label follows "checking", "up to date", "new
+            // version", download progress and failures without any signal handler.
+            // 更新状态，内联显示。`updateStatusText()` 读取更新器的属性，因此这个标签
+            // 自动跟随"检查中/最新/有新版本/下载/失败"，无需信号处理函数。
+            Label {
+                Layout.fillWidth: true
+                Layout.maximumWidth: column.measure
+                Layout.alignment: Qt.AlignHCenter
+                visible: text !== ""
+                text: page.updateStatusText()
+                color: page.updateError ? theme.danger : theme.textMuted
+                font.pixelSize: theme.fontSizeSmall
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
+
+            // Download progress. Visible only while the worker is transferring; the
+            // text above already says what is happening.
+            // 下载进度。仅在工作线程传输时可见；上方文字已说明正在发生什么。
+            ProgressBar {
+                Layout.fillWidth: true
+                Layout.maximumWidth: column.measure
+                Layout.alignment: Qt.AlignHCenter
+                visible: page.updateDownloading
+                from: 0
+                to: 1
+                value: page.updater ? page.updater.fraction : 0
+            }
+
+            // Why this build cannot install the update itself (source checkout,
+            // Linux package manager). Stated rather than hiding the install button
+            // silently.
+            // 本构建为何不能自行安装更新（源码目录、Linux 包管理器）。明说而不是静默隐藏
+            // 安装按钮。
+            Label {
+                Layout.fillWidth: true
+                Layout.maximumWidth: column.measure
+                Layout.alignment: Qt.AlignHCenter
+                visible: page.updateAvailableNow && !page.updateCanSelfInstall
+                         && page.updater !== null
+                         && page.updater.selfUpdateReason !== ""
+                text: page.updater ? page.updater.selfUpdateReason : ""
+                color: "#D08A2C"
+                font.pixelSize: theme.fontSizeSmall
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+            }
+
             // The two maintenance actions, SIDE BY SIDE.
             //
             // They used to be two separate centred buttons, one under the other, and because each was
@@ -170,7 +281,49 @@ Item {
                     variant: "outline"
                     text: page.app ? page.app.trE("update_check",
                                                   page.app.languageEpoch) : ""
-                    onClicked: if (page.app) page.app.checkForUpdates()
+                    enabled: !page.updateBusy
+                    onClicked: {
+                        if (page.updater)
+                            page.updater.check(true)
+                        else if (page.app)
+                            page.app.checkForUpdates()
+                    }
+                }
+
+                // The update is checked and offered here; downloading and launching
+                // are the same two steps the old modal dialog had, just inline.
+                // 更新在此检查与提供；下载和启动仍是旧模态对话框的那两步，只是内联了。
+                UiButton {
+                    size: "sm"
+                    variant: "primary"
+                    text: page.app ? page.app.trE("update_download",
+                                                  page.app.languageEpoch) : ""
+                    visible: page.updateAvailableNow && !page.updateDownloading
+                             && !page.updateStaged
+                    enabled: page.updater !== null && !page.updateBusy
+                    onClicked: {
+                        var result = page.updater.download()
+                        if (!result.ok && page.app)
+                            page.app.showStatus(result.reason, 4000)
+                    }
+                }
+
+                UiButton {
+                    size: "sm"
+                    variant: "primary"
+                    text: page.app ? page.app.trE("update_install",
+                                                  page.app.languageEpoch) : ""
+                    visible: page.updateStaged && page.updateCanSelfInstall
+                    enabled: page.updater !== null && !page.updateBusy
+                    onClicked: {
+                        var result = page.updater.install()
+                        if (page.app)
+                            page.app.showStatus(
+                                result.ok
+                                ? page.app.trE("update_install_started",
+                                               page.app.languageEpoch)
+                                : (result.reason || ""), 5000)
+                    }
                 }
 
                 // 1.0.6 offered "clear all logs" in its settings; the QML front-end
@@ -247,7 +400,14 @@ Item {
                 Layout.maximumWidth: column.measure
                 Layout.alignment: Qt.AlignHCenter
                 Layout.bottomMargin: theme.spacing
-                implicitHeight: licenseText.implicitHeight + 2 * theme.spacing
+                // A fixed, readable height keeps the full MIT text visible without
+                // asking a wrapped TextEdit to grow itself: `height: contentHeight`
+                // on a TextEdit inside an anchored parent stayed at the layout's
+                // minimum and showed only the first two lines.
+                // 固定且可读的高度让完整 MIT 文本可见，而不要求自动换行的 TextEdit
+                // 自增长：在锚定父项内用 `height: contentHeight` 时它停在布局最小值，
+                // 只显示前两行。
+                implicitHeight: 420
                 color: theme.surfaceAlt
                 radius: theme.radius
                 border.color: theme.border

@@ -514,6 +514,23 @@ Item {
     // 可测试，也便于以后在状态栏提示。
     property int externalDragRequestedId: -1
 
+    // Safety net for a gesture that loses its grab without a release/cancel
+    // event. Without it the floating card could stay on screen and the page would
+    // keep `dragStickerId` forever. 45s is longer than any intentional hold.
+    // 手势丢失抓取且没有 release/cancel 事件时的安全网。没有它，悬浮卡可能永久留在屏幕上，
+    // 页面会一直保留 `dragStickerId`。45 秒长于任何有意的长按。
+    Timer {
+        id: dragWatchdog
+        interval: 45000
+        repeat: false
+        running: page.dragStickerId >= 0 && !page.externalDragInProgress
+        onTriggered: {
+            if (page.app)
+                page.app.logDrag("watchdog timeout id=" + page.dragStickerId)
+            page.abortDrag()
+        }
+    }
+
     function maybeStartExternalDrag(sceneX, sceneY) {
         // A reorder drag that leaves the window becomes a NATIVE file drag: that
         // is the only mechanism that can carry a file into another application.
@@ -540,15 +557,26 @@ Item {
         var stickerId = page.dragStickerId
         page.externalDragInProgress = true
         page.externalDragRequestedId = stickerId
-        // Hide the in-scene ghost before the nested loop: the native drag image
-        // takes over, and two previews at once read as a stuck card.
-        // 在进入嵌套循环前隐藏场景内的幽灵：原生拖拽图像接管，同时出现两个预览会读作
-        // "卡片卡住了"。
-        page.dragStickerId = -1
-        page.dropIndex = -1
-        page.dropMode = "insert"
-        var started = page.app ? page.app.startFileDrag(stickerId) : false
+        // Keep `dragStickerId` alive while the native drag runs. The ghost is
+        // hidden by `externalDragInProgress`, and if `startFileDrag` reports that
+        // it could not start (no row, no path, destroyed window) the in-scene drag
+        // is still usable. Clearing it first was the "card detaches from the mouse
+        // and cannot leave the window" failure: one failed hand-off killed the
+        // gesture with no release and no log.
+        // 原生拖拽运行期间保留 `dragStickerId`。幽灵由 `externalDragInProgress` 隐藏；
+        // 若 `startFileDrag` 报告无法启动（没有行、没有路径、窗口已销毁），场景内拖拽仍
+        // 可用。先清掉它正是"卡片脱离鼠标且无法拖出窗口"的失败：一次交接失败就杀死了
+        // 手势，既没有 release 也没有日志。
+        var started = page.app ? page.app.startFileDrag(
+            stickerId, page.Window.window) : false
         page.externalDragInProgress = false
+        if (started) {
+            page.dragStickerId = -1
+            page.dropIndex = -1
+            page.dropMode = "insert"
+        } else {
+            page.externalDragRequestedId = -1
+        }
         return started
     }
 
@@ -557,6 +585,15 @@ Item {
             return
         page.dragSceneX = sceneX
         page.dragSceneY = sceneY
+        // The All view is an aggregation: there is no concrete group to write an
+        // order into, so it shows the floating card but never a drop target.
+        // "全部"是聚合视图：没有可写入顺序的具体分组，因此只显示悬浮卡片，绝不显示
+        // 放置目标。
+        if (page.allView) {
+            page.dropIndex = -1
+            page.dropMode = "insert"
+            return
+        }
         if (page.isTextGroup)
             page._hitTestMasonry(sceneX, sceneY)
         else
@@ -582,6 +619,9 @@ Item {
         // stayed frozen on screen forever, and no later click cleared them.
         // 卡片被销毁（模型重载、切换分组/筛选）的拖拽永远收不到 `dragEnded`；没有这里，
         // 浮动预览与放置指示会永久冻结在屏幕上，之后任何点击都清不掉它们。
+        if (page.dragStickerId >= 0 && page.app)
+            page.app.logDrag("aborted id=" + page.dragStickerId
+                             + " drop=" + page.dropIndex)
         page.dragStickerId = -1
         page.dropIndex = -1
         page.dropMode = "insert"
@@ -591,6 +631,22 @@ Item {
     }
 
     function finishDrag() {
+        if (page.dragStickerId >= 0 && page.app)
+            page.app.logDrag("released id=" + page.dragStickerId
+                             + " all=" + page.allView)
+        // All view: the floating card was only a preview; releasing must not write
+        // any order, because there is no group whose order it could be.
+        // “全部”视图：悬浮卡片只是预览；松手不得写入任何顺序，因为没有可写入顺序的分组。
+        if (page.allView) {
+            // A normal release in All is not an abort: clear the preview without
+            // writing an order, and without declaring an error in the log.
+            // 全部视图中的正常松手不是中止：清掉预览、不写顺序，也不在日志里声明错误。
+            page.dragStickerId = -1
+            page.dropIndex = -1
+            page.dropMode = "insert"
+            page.dropAfter = false
+            return
+        }
         if (page.dragStickerId >= 0 && page.dropIndex >= 0
                 && page.app && page.dropIndex < page.app.stickers.count) {
             var row = page.app.stickers.row(page.dropIndex)
@@ -615,6 +671,14 @@ Item {
                                                : page.gridColumns
                 if (page.dropMode === "swap")
                     page.app.swapSticker(page.dragStickerId, row.id, columns)
+                else if (page.dropVertical)
+                    // A top/bottom edge is a COLUMN-direction insert: use the
+                    // target's (column, order), not the next slot in row-major
+                    // order. Text masonry uses the same column semantics.
+                    // 上/下边缘是"列方向"插入：使用目标的（列, 位置），而不是行主序的
+                    // 下一格。文字瀑布流也使用相同的列语义。
+                    page.app.reorderStickerVertical(page.dragStickerId,
+                                                     row.id, page.dropAfter)
                 else if (page.dropAfter)
                     page.app.reorderStickerAfter(page.dragStickerId, row.id, columns)
                 else
@@ -885,6 +949,19 @@ Item {
         if (!page.app || page.editMode)
             return false
         return page.app.groups.currentId >= 0 && page.app.keyword === ""
+    }
+
+    // The All view has no concrete group to reorder into, but a card can still be
+    // picked up and carried as a floating preview. `dragEnabled` is therefore a
+    // separate gate from `reorderEnabled`: All permits the first and forbids the
+    // second.
+    // "全部"没有可重排到的具体分组，但卡片仍可以被拿起并作为悬浮预览跟随光标。
+    // 因此 `dragEnabled` 是独立于 `reorderEnabled` 的门：全部允许前者、禁止后者。
+    readonly property bool allView: !page.app || page.app.groups.currentId < 0
+    readonly property bool dragEnabled: {
+        if (!page.app || page.editMode)
+            return false
+        return page.reorderEnabled || page.allView
     }
 
     // The viewport width feeds the text packer, debounced: a resize storm from
@@ -1286,6 +1363,7 @@ Item {
                     textLimitMulti: page.app ? page.app.textLimitMulti : 200
                     editMode: page.editMode
                     reorderEnabled: page.reorderEnabled
+                    dragEnabled: page.dragEnabled
                     dragStickerId: page.dragStickerId
                     // The animator decodes from a FILESYSTEM path, not from the
                     // `file://` URL the Image shows. Without this binding the
@@ -1310,6 +1388,9 @@ Item {
                         page.dragAnimated = cardBody.animated
                                 || cardSlot.source.toLowerCase().endsWith(".gif")
                         page.dragAspect = cardBody.mediaAspect
+                        if (page.app)
+                            page.app.logDrag("started id=" + id
+                                             + " all=" + page.allView)
                     }
                     onDragMoved: function (id, sx, sy) {
                         page.updateDragMove(sx, sy)
@@ -1597,6 +1678,7 @@ Item {
                                                     ? page.app.textLimitMulti : 200
                                     editMode: page.editMode
                                     reorderEnabled: page.reorderEnabled
+                                    dragEnabled: page.dragEnabled
                                     dragStickerId: page.dragStickerId
                                     path: page.app.filePathOf(textSlot.stickerId)
                                     positionRoot: page.Window.window
@@ -1619,6 +1701,10 @@ Item {
                                         page.dragAnimated = textCard.animated
                                                 || textSlot.source.toLowerCase().endsWith(".gif")
                                         page.dragAspect = 1.0
+                                        if (page.app)
+                                            page.app.logDrag(
+                                                "started id=" + id
+                                                + " all=" + page.allView)
                                     }
                                     onDragMoved: function (id, sx, sy) {
                                         page.updateDragMove(sx, sy)
@@ -2024,7 +2110,7 @@ Item {
     Item {
         id: dragGhost
         objectName: "dragGhost"
-        visible: page.dragStickerId >= 0
+        visible: page.dragStickerId >= 0 && !page.externalDragInProgress
         z: 900
         // A square slot around a 2:1 GIF reads as a white card with a green band.
         // The ghost takes the sticker's own aspect inside the same box, so the

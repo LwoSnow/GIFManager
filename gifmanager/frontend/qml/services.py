@@ -286,15 +286,8 @@ class TrayService(QObject):
     toggleRequested = Signal()
     copyRequested = Signal()
     settingsRequested = Signal()
-    # "Check for updates" from the tray menu. The window is often hidden when the
-    # user wonders about a new release, so the tray is where the entry has to live.
-    # 托盘菜单里的"检查更新"。用户在想到新版本时窗口通常是隐藏的，因此入口必须在托盘里。
-    updateRequested = Signal()
-    # "Convert the whole library to GIF" from the tray menu. Same reason as the
-    # update entry: the window is often hidden, and this is a maintenance action
-    # rather than something tied to the visible group.
-    # 托盘菜单里的"全库转 GIF"。理由与更新入口相同：窗口通常隐藏，而这是维护动作、
-    # 不绑定到当前可见分组。
+    # "Convert the whole library to GIF" from the tray menu.
+    # 托盘菜单里的"全库转 GIF"。
     convertRequested = Signal()
     quitRequested = Signal()
     # The trigger reason, for diagnostics / 触发原因，用于诊断
@@ -353,10 +346,6 @@ class TrayService(QObject):
         self._action_settings.triggered.connect(self.settingsRequested)
         menu.addAction(self._action_settings)
 
-        self._action_update = QAction(self._t("update_check"), menu)
-        self._action_update.triggered.connect(self.updateRequested)
-        menu.addAction(self._action_update)
-
         self._action_convert = QAction(self._t("convert_library"), menu)
         self._action_convert.triggered.connect(self.convertRequested)
         menu.addAction(self._action_convert)
@@ -390,10 +379,6 @@ class TrayService(QObject):
         # 在 Windows 上左键点击图标是"把窗口给我"的手势，在 macOS 上是空操作，因此把原因
         # 一并传出。
         tray.activated.connect(self._on_activated)
-        # A click on a balloon opens the update dialog: the balloon text promises it,
-        # and a notification that promises an action must perform it.
-        # 点击气泡会打开更新对话框：气泡文案这样承诺，而承诺了动作的通知必须执行它。
-        tray.messageClicked.connect(self.updateRequested)
         tray.show()
 
         self._tray = tray
@@ -540,7 +525,6 @@ class TrayService(QObject):
         for attribute, key in (("_action_show", "toggle_window"),
                                ("_action_copy", "copy"),
                                ("_action_settings", "settings"),
-                               ("_action_update", "update_check"),
                                ("_action_convert", "convert_library"),
                                ("_action_quit", "quit")):
             action = getattr(self, attribute, None)
