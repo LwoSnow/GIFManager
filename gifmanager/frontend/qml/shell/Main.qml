@@ -81,17 +81,82 @@ ApplicationWindow {
         if (bridge.trayAvailable()) {
             close.accepted = false
             shell.hide()
-            bridge.tray.showMessage(bridge.appName, bridge.trE("tray_hidden", bridge.languageEpoch))
+            // ONE argument: the slot is registered as `@Slot(str)`, so a second
+            // argument was silently dropped by Qt ("Too many arguments, ignoring
+            // 1") and the balloon showed the application name instead of this
+            // text. The balloon's title is the tray's own title, set separately.
+            // 只传"一个"参数：该槽注册为 `@Slot(str)`，因此第二个参数会被 Qt 静默丢弃
+            // （"Too many arguments, ignoring 1"），气泡显示的是应用名而不是这段文字。
+            // 气泡标题是托盘自身的标题，另行设置。
+            bridge.tray.showMessage(bridge.trE("tray_hidden", bridge.languageEpoch))
         } else {
             close.accepted = true
         }
     }
+
+    // Persist the geometry as it SETTLES, not only when an exit handler happens to run.
+    //
+    // `onClosing` and the tray's quit are the documented writers and both work, but a process
+    // killed from
+    // a terminal (Ctrl+C) or one that crashes never reaches either - and the size the user
+    // just dragged is
+    // exactly what they expect back. A debounced write on the geometry properties covers every
+    // exit,
+    // including the ones that are not really exits.
+    // 几何"稳定下来"就保存，而不是只在某个退出处理器恰好运行时保存。
+    //
+    // `onClosing` 与托盘退出是文档化的写入者，两者都有效；但从终端被杀死（Ctrl+C）或崩溃的进程永远到不了
+    // 它们——而用户刚拖出来的尺寸正是他们期待下次还原的东西。对几何属性做防抖写入即可覆盖所有退出方式，
+    // 包括那些其实算不上退出的。
+    Timer {
+        id: geometrySaver
+        interval: 600
+        onTriggered: shell.saveGeometry()
+    }
+    onWidthChanged: geometrySaver.restart()
+    onHeightChanged: geometrySaver.restart()
+    onXChanged: geometrySaver.restart()
+    onYChanged: geometrySaver.restart()
 
     function saveGeometry() {
         bridge.saveWindowGeometry({
             "x": shell.x, "y": shell.y,
             "width": shell.width, "height": shell.height
         })
+    }
+
+    // True when the saved rectangle still has enough of itself on SOME screen to be
+    // grabbed with the mouse.
+    //
+    // A monitor that was unplugged (or a laptop that was docked) leaves the saved
+    // position on a screen that no longer exists. Restoring it verbatim put the
+    // window off-screen, and since the tray toggle only hides/shows, the user could
+    // not reach it again. Falling back to centring is the recoverable choice.
+    // 保存的矩形在"某块"屏幕上仍有足够部分可被鼠标抓取时为真。
+    //
+    // 被拔掉的显示器（或曾接过扩展坞的笔记本）会把保存的位置留在已不存在的屏幕上。原样
+    // 恢复会把窗口放到屏幕外，而托盘切换只做隐藏/显示，用户再也够不到它。回退到居中才是
+    // 可恢复的选择。
+    function geometryIsVisible(saved) {
+        if (!saved || saved.width <= 0 || saved.height <= 0)
+            return false
+        var screens = Qt.application.screens
+        for (var i = 0; i < screens.length; i++) {
+            var screen = screens[i]
+            var sx = (screen.virtualX !== undefined) ? screen.virtualX : 0
+            var sy = (screen.virtualY !== undefined) ? screen.virtualY : 0
+            var sw = screen.width
+            var sh = screen.height
+            if (sw <= 0 || sh <= 0)
+                continue
+            // 40 px of the title area must be on screen, which is what makes the
+            // window draggable by hand.
+            // 标题区必须有 40 像素在屏幕内，那才使窗口可以被手拖回来。
+            if (saved.x + 40 >= sx && saved.x <= sx + sw - 40
+                    && saved.y >= sy && saved.y <= sy + sh - 40)
+                return true
+        }
+        return false
     }
 
     function openSettings() {
@@ -103,17 +168,28 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+F"; onActivated: searchField.forceActiveFocus() }
     Shortcut { sequence: "Ctrl+Q"; onActivated: bridge.quit() }
     Shortcut { sequence: "F1"; onActivated: shell.openSettings() }
-    // 复制选中（或首张可见）贴纸——与托盘"复制"同一条路径。
-    // Copy the selected (or first visible) sticker — the tray's copy route.
-    Shortcut { sequence: "Ctrl+C"; onActivated: bridge.copySelectionRequested() }
+    // Ctrl+C is NOT a QML Shortcut: a window-scope shortcut fires even while a text
+    // field has focus, so copying text out of the search box would have copied a
+    // sticker instead. The bridge's application-level filter checks the focused item
+    // and steps aside for text editors.
+    // Ctrl+C "不是" QML 的 Shortcut：窗口级快捷键在文本框持有焦点时也会触发，于是从搜索框
+    // 复制文字会变成复制贴纸。桥的应用级过滤器会检查持有焦点的元素，并在文本编辑器上让路。
     Shortcut {
         sequence: "Delete"
         onActivated: {
             // 编辑模式下删除所选；普通模式不响应，防止误删。
             // Delete the selection in edit mode; inert otherwise, so a stray
             // keypress cannot delete anything.
+            //
+            // It opens the SAME confirmation dialog as the toolbar button. Calling
+            // `bridge.deleteSelection()` directly here bypassed the count warning and
+            // deleted every copy sharing the content hash across all groups, with no
+            // way back - one stray keypress was enough.
+            // 它打开与工具栏按钮"同一个"确认对话框。直接调用 `bridge.deleteSelection()`
+            // 绕过了数量警示，并会删掉所有分组中共享该内容哈希的每一个副本，无法撤销——一次
+            // 误触就够了。
             if (libraryPage.editMode && bridge.stickers.selectedCount > 0)
-                bridge.deleteSelection()
+                editDeleteDialog.open()
         }
     }
     Shortcut {
@@ -262,6 +338,12 @@ ApplicationWindow {
                 // 搜索框，与原项目的 `SearchBar` 一样拉伸（圆角、清除按钮、聚焦描边）。
                 UiTextField {
                     id: searchField
+                    // Named so a check can focus it and then click somewhere else, which is
+                    // the only way to
+                    // exercise "clicking outside a field ends its focus" without a human.
+                    // 命名使检查能聚焦它、再点击别处——这是无需人工即可验证"点击字段之外会结束其焦点"的唯一
+                    // 方式。
+                    objectName: "searchField"
                     Layout.fillWidth: true
                     Layout.preferredHeight: 32
                     placeholderText: bridge.trE("search_placeholder", bridge.languageEpoch)
@@ -272,7 +354,19 @@ ApplicationWindow {
                     // 边框、聚焦环、圆角与文字色现在来自 `UiTextField`（遵循 SWB 的
                     // `SwbTextField`）。此前的版本在此重画了一个 16px 圆角的胶囊，与设计令牌冲突。
                     onTextEdited: searchTimer.restart()
-                    onAccepted: searchTimer.trigger()
+                    // A `Timer` has no `trigger()` method (only start/stop/restart),
+                    // so this used to throw `TypeError: Property 'trigger' ... is not
+                    // a function` on every Enter: the search was not submitted
+                    // immediately and the error made it to the console. Stopping the
+                    // debounce and applying the keyword directly is what Enter means.
+                    // `Timer` 没有 `trigger()` 方法（只有 start/stop/restart），因此这里
+                    // 过去每次回车都抛 `TypeError: Property 'trigger' ... is not a function`：
+                    // 搜索没有立即提交，而错误进了控制台。停掉防抖并直接应用关键字，才是回车
+                    // 应有的行为。
+                    onAccepted: {
+                        searchTimer.stop()
+                        bridge.setKeyword(searchField.text)
+                    }
 
                     Timer {
                         id: searchTimer
@@ -347,7 +441,8 @@ ApplicationWindow {
                     // `theme.surfaceHover`.
                     // 用 ghost，使悬停底色来自设计令牌，而不是手工混出的 `theme.surfaceHover`。
                     variant: "ghost"
-                    // An explicit `UiToolTip`, not the attached `ToolTip.*` form: the attached one is
+                    // An explicit `UiToolTip`, not the attached `ToolTip.*` form: the attached
+                    // one is
                     // drawn by `QtQuick.Controls.Basic` and kept its own frame regardless of the
                     // application palette.
                     // 显式的 `UiToolTip`，而非附加属性 `ToolTip.*`：附加形式由
@@ -409,6 +504,7 @@ ApplicationWindow {
         // ---- body: the library --------------------------------------------
         LibraryPage {
             id: libraryPage
+            objectName: "libraryPage"
             Layout.fillWidth: true
             Layout.fillHeight: true
             app: bridge
@@ -485,7 +581,8 @@ ApplicationWindow {
                 // `importBar.width` - each depended on the other, and Qt reported
                 // `QML QQuickRectangle: Binding loop detected for property "width"` the moment an
                 // import started. Sizing the fill to the bar breaks the cycle: the label no longer
-                // needs to exclude it, because the fill is drawn UNDER the text rather than beside it.
+                // needs to exclude it, because the fill is drawn UNDER the text rather than
+                // beside it.
                 // 用"状态栏"的宽度，而不是 `statusLabel.width`。
                 //
                 // 它过去是 `statusLabel.width * fraction`，而 `statusLabel.width` 又减去了
@@ -520,10 +617,13 @@ ApplicationWindow {
                     id: editBtn
                     // Derived from the status bar's height, then reduced.
                     //
-                    // The bar is `theme.statusHeight` (26) tall. Filling it exactly made the buttons
-                    // look TALLER than the strip they sit in - the bar's 1px top border plus the row's
+                    // The bar is `theme.statusHeight` (26) tall. Filling it exactly made the
+                    // buttons
+                    // look TALLER than the strip they sit in - the bar's 1px top border plus
+                    // the row's
                     // own padding left them visually overflowing the bottom. Five pixels off brings
-                    // their bottom edge in line with the bar's and keeps them reading as a segment of
+                    // their bottom edge in line with the bar's and keeps them reading as a
+                    // segment of
                     // the bar rather than as pills resting on it.
                     // 由状态栏高度推导，再加以缩减。
                     //
@@ -558,9 +658,12 @@ ApplicationWindow {
 
                     // "全选" becomes "取消全选" once everything is selected.
                     //
-                    // The label is derived from a notifying count rather than from `bridge.allSelected()`
-                    // : a binding that CALLS a method has no dependency to re-evaluate on, so the label
-                    // would be computed once and never change - the same defect that left the settings
+                    // The label is derived from a notifying count rather than from
+                    // `bridge.allSelected()`
+                    // : a binding that CALLS a method has no dependency to re-evaluate on, so
+                    // the label
+                    // would be computed once and never change - the same defect that left the
+                    // settings
                     // shortcut preview stale. `count` and `selectedCount` both notify through
                     // `countChanged`, which every selection change emits.
                     // 全选之后"全选"变成"取消全选"。
@@ -575,7 +678,8 @@ ApplicationWindow {
                     text: everythingSelected
                           ? bridge.trE("edit_deselect_all", bridge.languageEpoch)
                           : bridge.trE("edit_select_all", bridge.languageEpoch)
-                    // `bridge.selectAll()` toggles (select all / clear), matching the label above it.
+                    // `bridge.selectAll()` toggles (select all / clear), matching the label
+                    // above it.
                     // 调用 `bridge.selectAll()` 做切换（全选/清空），与它上方的文案一致。
                     onClicked: bridge.selectAll()
                 }
@@ -696,6 +800,10 @@ ApplicationWindow {
                 updateDialog.openWithCheck(false)
                 return
             }
+            if (kind === "convertLibrary") {
+                convertDialog.open()
+                return
+            }
             if (kind === "groupCreate") {
                 groupDialog.openCreate()
                 return
@@ -721,6 +829,12 @@ ApplicationWindow {
             messageDialog.bodyText = body
             messageDialog.standardButtons = Dialog.Ok
             messageDialog.open()
+        }
+        // A manual "check for updates" (tray menu, About page, or a clicked balloon)
+        // always checks; the cached result is not replayed.
+        // 手动"检查更新"（托盘菜单、关于页或点击气泡）总是发起检查，不重放缓存结果。
+        function onUpdateRequested() {
+            updateDialog.openManual()
         }
     }
 
@@ -803,6 +917,21 @@ ApplicationWindow {
         app: bridge
     }
 
+    ConvertDialog {
+        id: convertDialog
+        app: bridge
+    }
+
+    // Shown only when a 1.x library exists somewhere else AND this library already has
+    // stickers: the
+    // empty case is handled by the silent first-run adoption, which has nothing to overwrite.
+    // 仅当别处存在 1.x 素材库"且"本库已有贴纸时显示：空库情形由静默的首次运行接收处理，因为没有可覆盖
+    // 的东西。
+    LegacyMergeDialog {
+        id: legacyMergeDialog
+        app: bridge
+    }
+
     SettingsWindow {
         id: settingsWindow
         app: bridge
@@ -814,6 +943,23 @@ ApplicationWindow {
     //
     // 两者都是"系统级"界面，因此在此接线而不是在某个页面上。
 
+    // Deferred by one event-loop turn: `Bridge.legacyMergeCandidate()` reads the database, and
+    // calling it
+    // from inside `Component.onCompleted` would run a query while the scene is still being built.
+    // 延后一个事件循环周期：`Bridge.legacyMergeCandidate()` 会读数据库，在 `Component.onCompleted` 内
+    // 调用等于在场景尚未构建完成时执行查询。
+    Timer {
+        id: legacyMergeCheck
+        interval: 700
+        onTriggered: {
+            if (!bridge || !bridge.legacyMergeCandidate)
+                return
+            var candidate = bridge.legacyMergeCandidate()
+            if (candidate && candidate.path)
+                legacyMergeDialog.openFor(candidate)
+        }
+    }
+
     Component.onCompleted: {
         // The frameless flags and the restored geometry must land before the
         // first show, or the window flashes with a title bar.
@@ -821,7 +967,8 @@ ApplicationWindow {
         shell.flags = shell.baseFlags
                       | (bridge.alwaysOnTop ? Qt.WindowStaysOnTopHint : 0)
         var geometry = bridge.loadWindowGeometry()
-        if (geometry && geometry.width > 0 && geometry.height > 0) {
+        if (geometry && geometry.width > 0 && geometry.height > 0
+                && shell.geometryIsVisible(geometry)) {
             shell.x = geometry.x
             shell.y = geometry.y
             shell.width = geometry.width
@@ -831,21 +978,46 @@ ApplicationWindow {
             // `_restore_geometry` did. Guarded: headless platforms (offscreen)
             // report no usable screen, and a thrown binding here would break the
             // whole startup chain in `Component.onCompleted`.
+            //
+            // The properties used here are the ones `Screen` actually has. The
+            // previous version read `availableVirtualWidth/X/Y/Height`, which do NOT
+            // exist in Qt 6 (they evaluated to undefined), so the guard was always
+            // false and the window was never centred - it landed wherever the
+            // platform put it while the comment claimed otherwise.
             // 首次启动：在屏幕上居中，与原版的 `_restore_geometry` 一致。带防护：无头
             // 平台（offscreen）报不出可用屏幕，而这里绑定抛错会打断 Component.onCompleted
             // 里的整条启动链。
+            //
+            // 此处使用的是 `Screen` 上"确实存在"的属性。旧版本读的是
+            // `availableVirtualWidth/X/Y/Height`，它们在 Qt 6 中并不存在（求值为 undefined），
+            // 因此防护恒为假、窗口从未居中——它落在平台放置的位置，而注释却声称居中。
             var screen = shell.screen
-            if (screen && screen.availableVirtualWidth > 0) {
-                shell.x = screen.availableVirtualX
-                          + (screen.availableVirtualWidth - shell.width) / 2
-                shell.y = screen.availableVirtualY
-                          + (screen.availableVirtualHeight - shell.height) / 2
+            if (screen && screen.desktopAvailableWidth > 0) {
+                var originX = screen.virtualX !== undefined ? screen.virtualX : 0
+                var originY = screen.virtualY !== undefined ? screen.virtualY : 0
+                shell.x = originX
+                          + (screen.desktopAvailableWidth - shell.width) / 2
+                shell.y = originY
+                          + (screen.desktopAvailableHeight - shell.height) / 2
+            } else if (screen && screen.width > 0) {
+                // Last resort: a headless screen still has a size; centre in it.
+                // 最后手段：无头屏幕也有尺寸，在其中居中。
+                shell.x = (screen.width - shell.width) / 2
+                shell.y = (screen.height - shell.height) / 2
             }
         }
         shell.show()
         bridge.applyWindowEffects(shell)
         bridge.attach_window(shell)
         bridge.showStatus(bridge.trE("ready", bridge.languageEpoch), 1500)
+
+        // The merge question comes AFTER the window is shown: the migration of a large library
+        // can take
+        // seconds, and asking before anything is on screen would look like a hang with a
+        // dialog on top.
+        // 合并询问放在窗口显示"之后"：大素材库的合并可能耗时数秒，在任何东西上屏之前发问会像是"卡住之上
+        // 又叠了一个对话框"。
+        legacyMergeCheck.start()
     }
 
     Connections {
@@ -889,6 +1061,21 @@ ApplicationWindow {
                           | (bridge.alwaysOnTop ? Qt.WindowStaysOnTopHint : 0)
             shell.show()
             bridge.applyWindowEffects(shell)
+        }
+    }
+
+    // The conversion entry lives in the tray because it is a maintenance action on
+    // the whole library, not on the group that happens to be open - and the window is
+    // often hidden when the user remembers it.
+    // 转换入口放在托盘，因为它是对整个素材库的维护动作、而非对当前打开的分组——而且用户
+    // 想起它时窗口通常是隐藏的。
+    Connections {
+        target: bridge.tray
+        function onConvertRequested() {
+            bridge.requestDialog(
+                "convertLibrary",
+                bridge.trE("convert_library", bridge.languageEpoch),
+                bridge.trE("convert_library_hint", bridge.languageEpoch))
         }
     }
 }

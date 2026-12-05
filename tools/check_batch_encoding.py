@@ -37,6 +37,7 @@ file will try to add Chinese and hit this again. A mechanical check turns a sile
 把静默的"无法运行"变成检查期一个有名字的失败。中文说明应放在 `docs/RUNNING.md`，那里 UTF-8 是
 正确的。
 """
+import os
 import pathlib
 import sys
 
@@ -46,6 +47,17 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # we do not own, and failing on one would be a false alarm.
 # 不值得扫描的目录：虚拟环境里尽是别人的批处理文件，为其中一个报错会是虚警。
 SKIP_PARTS = {".venv", "venv", "__pycache__", "node_modules", "target", ".git"}
+
+# A PREFIX match as well as the exact names above, because a virtual environment is often named
+# after the
+# platform it targets: this repository carries `.venv` (Windows) and `.venv-linux` side by side, and
+# the exact-name set let the walk descend into the Linux one, where `lib64` is a symlink that cannot
+# be stat'd on Windows - the whole check died with `PermissionError` instead of reporting batch
+# files.
+# 除上面的精确名字外再加"前缀"匹配：虚拟环境常以目标平台命名——本仓库同时存在 `.venv`（Windows）与
+# `.venv-linux`，而只按精确名字匹配会让遍历走进后者，其 `lib64` 是在 Windows 上无法 stat 的符号链接
+# ——整项检查以 `PermissionError` 崩掉，而不是报告批处理文件。
+SKIP_PREFIXES = (".venv",)
 
 SUFFIXES = (".bat", ".cmd")
 
@@ -58,12 +70,19 @@ SUFFIXES = (".bat", ".cmd")
 
 
 def batch_files():
-    for path in sorted(ROOT.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in SUFFIXES:
-            continue
-        if SKIP_PARTS & set(path.parts):
-            continue
-        yield path
+    # `os.walk` with pruned `dirnames` rather than `rglob`: pruning never DESCENDS into a
+    # skipped tree, so
+    # an unreadable symlink inside it is never stat'd. Filtering after the fact cannot promise that.
+    # 用 `os.walk` 并剪掉 `dirnames`，而不是 `rglob`：剪枝不会"下探"被跳过的子树，因此其中不可读的
+    # 符号链接永远不会被 stat。事后过滤做不到这一点。
+    for dirpath, dirnames, filenames in os.walk(ROOT, onerror=lambda error: None):
+        dirnames[:] = [
+            name for name in dirnames
+            if name not in SKIP_PARTS and not name.startswith(SKIP_PREFIXES)
+        ]
+        for name in sorted(filenames):
+            if name.lower().endswith(SUFFIXES):
+                yield pathlib.Path(dirpath) / name
 
 
 def main():

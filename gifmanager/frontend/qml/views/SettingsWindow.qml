@@ -19,6 +19,7 @@ import "../components/ui"
 
 Window {
     id: settingsWindow
+    objectName: "settingsWindow"
 
     required property var app
 
@@ -53,10 +54,12 @@ Window {
     minimumHeight: 380
     visible: false
     title: app ? app.trE("settings", app.languageEpoch) : "GIFManager"
-    // TRANSPARENT, so the rounded frame below can show through at the corners. A solid window colour
-    // here would paint square corners over the rounded ones.
-    // 透明，使下方带圆角的外框能在四角透出。此处若给实色，会在圆角之上画出方角。
-    color: "transparent"
+    // OPAQUE, exactly like the main window (`Main.qml`'s `color: theme.window`), because the rounding is
+    // the platform's job: a transparent window would paint its square QML children into the corners the
+    // compositor is trying to round.
+    // 不透明，与主窗口完全一致（`Main.qml` 的 `color: theme.window`），因为圆角是平台的事：透明窗口会
+    // 把它的方角 QML 子元素画进合成器正试图圆掉的那些角落。
+    color: theme.window
     // A frameless always-on-top tool window — the original dialog's exact
     // flags. WITHOUT the frameless hint Qt draws a native title bar above the
     // custom one, which showed as a black strip that matched nothing.
@@ -72,47 +75,121 @@ Window {
         // 视图的 `onVisibleChanged` 承担的副作用相同。
         if (settingsWindow.app && settingsWindow.app.settings)
             settingsWindow.app.settings.load()
+        // The per-process GPU usage needs a slow Windows query, so it runs in the
+        // background while the dialog is already usable; this only asks once.
+        // 按进程的 GPU 使用情况需要较慢的 Windows 查询，因此在对话框已可用时后台运行；
+        // 这里只请求一次。
+        if (settingsWindow.app)
+            settingsWindow.app.ensureGpuProbe()
         show()
         raise()
         requestActivate()
+        // Re-apply the rounding on EVERY open, not only once at construction.
+        //
+        // The corner preference is a property of the NATIVE window, and this window is hidden rather than
+        // destroyed between opens. Whatever the platform does to a hidden-then-shown surface (the reported
+        // symptom was rounded the first time and square afterwards), re-applying is one cheap call and is
+        // idempotent - much cheaper than reasoning about which platforms reset it.
+        // 每次打开都重新应用圆角，而不是只在构造时应用一次。
+        //
+        // 圆角偏好是"原生"窗口的属性，而本窗口在两次打开之间只是隐藏、并未销毁。无论平台对"隐藏后再显示"
+        // 的表面做了什么（被报告的现象正是第一次圆角、之后变方），重新应用都是一次廉价且幂等的调用——比
+        // 去推理哪个平台会重置它便宜得多。
+        if (settingsWindow.app)
+            settingsWindow.app.applyWindowEffects(settingsWindow)
+    }
+
+    // Cancel the pending edits and close — the 取消 button's contract, shared with
+    // Escape.
+    // 取消待定编辑并关闭——"取消"按钮的契约，与 Escape 共用。
+    function cancelAndClose() {
+        if (settingsWindow.app) {
+            settingsWindow.app.endHotkeyCapture()
+            if (settingsWindow.app.settings)
+                settingsWindow.app.settings.cancelPending()
+        }
+        settingsWindow.close()
+    }
+
+    // Escape cancels and closes, like the original QDialog did. The rewrite had no
+    // Esc handling at all, so the one gesture every dialog user tries first did
+    // nothing here.
+    // Escape 取消并关闭，与原 QDialog 一致。重写版完全没有 Esc 处理，于是每个对话框用户
+    // 第一个会试的手势在这里毫无反应。
+    Shortcut {
+        sequence: "Esc"
+        onActivated: settingsWindow.cancelAndClose()
+    }
+
+    // A hotkey capture MUST NOT outlive this window.
+    //
+    // The capture installs a PROCESS-WIDE key filter that swallows every key press,
+    // and the field disarms it from `Component.onDestruction` — but `Window.close()`
+    // only HIDES the window, so the QML objects survive and that destruction handler
+    // never runs. The leaked filter then ate the next keystroke in the library and,
+    // worse, committed it as the new global shortcut. Disarm on both the close event
+    // and the visibility change; `endHotkeyCapture` is idempotent, so calling it when
+    // nothing is armed is free.
+    // 热键捕获"不得"比本窗口活得更久。
+    //
+    // 捕获会安装一个"进程级"按键过滤器，吞掉每一次击键；字段在 `Component.onDestruction`
+    // 中解除它——但 `Window.close()` 只是"隐藏"窗口，QML 对象仍存活，那个销毁处理器永远
+    // 不会运行。泄漏的过滤器随后吃掉素材库里的下一次击键，更糟的是把它提交为新的全局快捷键。
+    // 在关闭事件与可见性变化两处都解除；`endHotkeyCapture` 是幂等的，没有捕获时调用无代价。
+    onClosing: if (settingsWindow.app) settingsWindow.app.endHotkeyCapture()
+    onVisibleChanged: {
+        if (!settingsWindow.visible && settingsWindow.app)
+            settingsWindow.app.endHotkeyCapture()
     }
 
     Component.onCompleted: if (app) app.applyWindowEffects(settingsWindow)
 
-    // The visible frame, so the window can have ROUNDED corners.
+    // ROUNDED CORNERS, the same way the main window gets them: an opaque window colour plus the
+    // platform's own rounding request.
     //
-    // # Why the rounding is drawn here and not left to the compositor
+    // # Why the QML-drawn frame that used to be here did not work
     //
-    // `applyWindowEffects` asks DWM to round the window, which works on Windows 11 and does nothing on
-    // Windows 10 - and there is no portable request for it on X11 or Wayland either. So the rounding
-    // is drawn in QML: the window itself is TRANSPARENT, and this rectangle supplies both the fill and
-    // the corners. That works on every platform, and it also gives the 1px edge that separates the
-    // window from whatever is behind it.
+    // This window used to be `color: "transparent"` with a single rounded `Rectangle` "frame" supplying
+    // the fill and the corners, with a 1px inset for its border. The rounding never showed: the frame's
+    // children - the title bar, the sidebar, the footer - are opaque rectangles that fill their slots,
+    // and a `Rectangle`'s `radius` rounds its OWN edges, not its children's. So the title bar painted
+    // square corners straight over the frame's top-left and top-right arcs, and `clip: true` clips to
+    // the rectangular bounds rather than to the rounded shape. The window looked square, which is
+    // exactly what was reported.
     //
-    // The 1px `anchors.margins` is not decoration: without it the frame's own border is clipped by the
-    // window bounds and the top and left edges disappear.
-    // 可见的外框，使窗口能有"圆角"。
+    // # What it does now
     //
-    // # 为什么圆角画在这里而不是交给合成器
+    // `SettingsWindow` mirrors `Main.qml`: the window paints `theme.window` itself and asks
+    // `applyWindowEffects` (DWM `DWMWA_WINDOW_CORNER_PREFERENCE`) to round the native window. The
+    // compositor then clips the whole surface to that radius, so every child - however square - is
+    // rounded with it, and the two windows have identical corners by construction rather than by
+    // matching two hand-tuned radii.
     //
-    // `applyWindowEffects` 请 DWM 给窗口加圆角，它在 Windows 11 上有效、在 Windows 10 上什么也不做
-    // ——而在 X11 或 Wayland 上也没有可移植的请求方式。因此圆角在 QML 里绘制：窗口自身是"透明"的，
-    // 这个矩形同时提供填充与圆角。这在每个平台上都有效，并且顺带给出把窗口与背后内容区分开的 1px 边。
+    // The 1px border is gone with the frame. The main window has none either: after the DWM rounding,
+    // an edge that sits exactly on the window boundary is clipped in half, which reads as a broken
+    // outline rather than as a border.
+    // 圆角，与主窗口采用同一套办法：不透明的窗口底色，加上平台自身的圆角请求。
     //
-    // 1px 的 `anchors.margins` 不是装饰：没有它，外框自己的边框会被窗口边界裁掉，上边与左边会消失。
-    Rectangle {
+    // # 这里原先那个 QML 手画外框为什么没生效
+    //
+    // 本窗口过去是 `color: "transparent"`，再用一个带圆角的 `Rectangle`"外框"提供填充与圆角，
+    // 并为它的边框留了 1px 内缩。圆角从未出现：外框的子元素——标题栏、侧栏、底栏——都是填满各自
+    // 区域的实色矩形，而 `Rectangle` 的 `radius` 只圆"它自己"的边缘、不圆子元素。于是标题栏把方角
+    // 直接画在外框左上/右上两道弧线之上，而 `clip: true` 也只是按矩形边界裁剪、不按圆角形状裁剪。
+    // 窗口看起来就是方的——正是被报告的现象。
+    //
+    // # 现在的做法
+    //
+    // `SettingsWindow` 与 `Main.qml` 一致：窗口自己涂 `theme.window`，再由 `applyWindowEffects`
+    //（DWM 的 `DWMWA_WINDOW_CORNER_PREFERENCE`）给原生窗口加圆角。合成器随后把整个表面裁到该半径，
+    // 因此每个子元素——不论多"方"——都跟着被圆掉；两个窗口的圆角在构造上相同，而不是靠对齐两个手工
+    // 调出的半径。
+    //
+    // 那条 1px 边框随外框一同去掉了。主窗口也没有：DWM 圆角之后，正好压在窗口边界上的边会被裁掉
+    // 一半，读起来是"断掉的轮廓"而不是边框。
+    Item {
         id: frame
         anchors.fill: parent
-        anchors.margins: 1
-        radius: theme.uiMetrics.uiRadiusLarge
-        color: theme.window
-        border.color: theme.uiColors.borderStrong
-        border.width: 1
-
-        // Everything visible lives inside the frame, clipped to it so no child paints over the
-        // rounded corners.
-        // 所有可见内容都在外框内，并被裁剪到它，使任何子元素都不会盖住圆角。
-        clip: true
 
         ColumnLayout {
             anchors.fill: parent
@@ -439,7 +516,15 @@ Window {
 
                                 Loader {
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: theme.controlHeight
+                                    // Info rows are multi-line text (adapter names, a
+                                    // long executable path), so a fixed control height
+                                    // would clip them.
+                                    // 信息行是多行文本（显卡名、很长的可执行文件路径），
+                                    // 固定的控件高度会裁掉它们。
+                                    Layout.preferredHeight: rowRoot.kind === "info"
+                                        ? Math.max(theme.controlHeight,
+                                                   item ? item.implicitHeight : 0)
+                                        : theme.controlHeight
                                     sourceComponent: {
                                         switch (rowRoot.kind) {
                                         case "bool": return boolControl
@@ -448,6 +533,8 @@ Window {
                                         case "choice": return choiceControl
                                         case "hotkey": return hotkeyControl
                                         case "file": return fileControl
+                                        case "info": return infoControl
+                                        case "action": return actionControl
                                         default: return textControl
                                         }
                                     }
@@ -582,6 +669,17 @@ Window {
                                 Component.onCompleted: currentIndex = Math.max(
                                     0, indexOfValue(controlValue))
                                 onActivated: {
+                                    // An entry marked `disabled` (an adapter Windows
+                                    // cannot classify) must not become the value: put
+                                    // the selection back where it was.
+                                    // 标记为 `disabled` 的条目（Windows 无法归类的显卡）
+                                    // 不得成为取值：把选中项放回原处。
+                                    var picked = model[index]
+                                    if (picked && picked.disabled === true) {
+                                        currentIndex = Math.max(
+                                            0, indexOfValue(controlValue))
+                                        return
+                                    }
                                     // 外观 applies AT ONCE; every other choice stays a draft.
                                     //
                                     // A colour scheme is not a value the user needs to confirm: picking
@@ -607,6 +705,55 @@ Window {
                                     else
                                         settingsWindow.app.settings.setValue(controlField,
                                                                              currentValue)
+                                }
+                            }
+                        }
+
+                        Component {
+                            id: infoControl
+                            // Read-only text, muted: it reports what the machine says,
+                            // it is not something the user edits. Selectable so a long
+                            // path can be copied.
+                            // 只读文本，弱化配色：它报告机器的说法，不是用户可编辑的值。
+                            // 可选中，使长路径能被复制。
+                            Label {
+                                property var controlValue: undefined
+
+                                // The Loader is not a layout, so `Layout.fillWidth`
+                                // would be ignored and the label would keep its
+                                // implicit width - which clipped long adapter names and
+                                // executable paths at the panel edge.
+                                // Loader 不是布局，`Layout.fillWidth` 会被忽略，标签会保持
+                                // 隐式宽度——这会把长显卡名与可执行文件路径裁在面板边缘。
+                                width: parent ? parent.width : implicitWidth
+                                text: controlValue === undefined ? "" : String(controlValue)
+                                color: theme.textMuted
+                                font.pixelSize: theme.fontSizeSmall
+                                wrapMode: Text.WrapAnywhere
+                            }
+                        }
+
+                        Component {
+                            id: actionControl
+                            // A command, not a value. The row's label already names the
+                            // action, so the button carries the verb while the row
+                            // stays readable as "what this does".
+                            // 命令而非值。行标签已点明动作，因此按钮只承载动词，行本身仍读作
+                            // "这是做什么的"。
+                            RowLayout {
+                                property string controlField: ""
+
+                                spacing: theme.spacingTight
+                                UiButton {
+                                    size: "sm"
+                                    variant: "outline"
+                                    text: settingsWindow.app
+                                          ? settingsWindow.app.trE(
+                                                "gpu_detect_start",
+                                                settingsWindow.app.languageEpoch)
+                                          : ""
+                                    onClicked: if (controlField === "gpu_detect")
+                                                   settingsWindow.app.detectGpu()
                                 }
                             }
                         }
@@ -884,10 +1031,7 @@ Window {
                 UiButton {
                     text: settingsWindow.app
                           ? settingsWindow.app.trE("cancel", settingsWindow.app.languageEpoch) : ""
-                    onClicked: {
-                        settingsWindow.app.settings.cancelPending()
-                        settingsWindow.close()
-                    }
+                    onClicked: settingsWindow.cancelAndClose()
                 }
 
                 UiButton {

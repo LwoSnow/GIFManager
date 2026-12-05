@@ -45,6 +45,7 @@ import "../components/ui"
 
 UiDialog {
     id: moveDialog
+    objectName: "moveDialog"
 
     required property var app
 

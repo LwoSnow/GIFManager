@@ -24,9 +24,12 @@ Item {
     id: page
     // Named so a check can drive the sweep state machine directly.
     //
-    // The long-press semantics live entirely in `beginSweep`/`applySweep`/`endSweep` plus a timer, and
-    // verifying them through real mouse events would mean crossing the overlay's hit test - a different
-    // mechanism from the one under test. An explicit name lets the state machine be exercised on its
+    // The long-press semantics live entirely in `beginSweep`/`applySweep`/`endSweep` plus a
+    // timer, and
+    // verifying them through real mouse events would mean crossing the overlay's hit test - a
+    // different
+    // mechanism from the one under test. An explicit name lets the state machine be exercised
+    // on its
     // own: hold -> armed, release before the hold -> toggle.
     // 命名使检查能直接驱动扫选状态机。
     //
@@ -47,6 +50,37 @@ Item {
     readonly property int nameStrip: theme.nameStrip
     readonly property int cardGap: theme.cardGap
     readonly property int gridMargin: theme.gridMargin
+
+    // The height a card devotes to its name strip, or 0 when names are hidden.
+    //
+    // ONE value used by the cell, the delegate and (through `StickerCard`) the card
+    // itself. It used to be `nameStrip` here and `nameFontSize + 10` there, so raising
+    // the name font above 12 made every card taller than its cell - the rows
+    // overlapped - and hiding names left a 22 px hole under every card.
+    // 卡片为名称条留出的高度；隐藏名称时为 0。
+    //
+    // 单元格、委托以及（经 `StickerCard`）卡片自身"共用"这一个值。它过去在这里是
+    // `nameStrip`、在那里是 `nameFontSize + 10`，于是把名称字号调到 12 以上会让每张卡片
+    // 高过自己的单元格——行与行重叠——而隐藏名称会在每张卡片下方留下 22 像素的洞。
+    readonly property int nameHeight: (page.app && page.app.showNames)
+                                      ? Math.max(page.nameStrip,
+                                                 page.app.nameFontSize + 10)
+                                      : 0
+
+    // How many columns the image grid currently shows. Used by "one-click tidy":
+    // the store needs a column count, and the page is the only place that knows the
+    // cell width and margins. Duplicating the formula in Python would let the two
+    // drift, and a tidy that packs one column too many clips the last one.
+    // 图片网格当前显示多少列。供"一键整理"使用：存储层需要列数，而页面是唯一知道单元格
+    // 宽度与边距的地方。在 Python 里再复制一套公式会让两者漂移，而多排一列的整理会裁掉
+    // 最后一列。
+    function gridColumns() {
+        var cell = grid.cellWidth
+        if (!(cell > 0))
+            return 1
+        var usable = grid.width - 2 * page.gridMargin
+        return Math.max(1, Math.floor(usable / cell))
+    }
 
     // ---- mode -------------------------------------------------------------
     //
@@ -101,13 +135,25 @@ Item {
 
     // Which stickers are ACTUALLY on screen, as an id list the cards test themselves against.
     //
-    // Computed from `contentY`, the cell height and the column count - the same arithmetic the sweep's
+    // Computed from `contentY`, the cell height and the column count - the same arithmetic the
+    // sweep's
     // hit test uses - because the view does not expose delegate geometry usefully (every delegate
-    // reported `y == 0` in measurement) and does not hide off-screen delegates either (60 of 60 stayed
-    // `visible` and stayed registered, which is what starved the animator's cap and froze the top half).
+    // reported `y == 0` in measurement) and does not hide off-screen delegates either (60 of
+    // 60 stayed
+    // `visible` and stayed registered, which is what starved the animator's cap and froze the
+    // top half).
     //
-    // One extra row above and below is included so a card is already registered by the time it scrolls
+    // One extra row above and below is included so a card is already registered by the time it
+    // scrolls
     // in, instead of appearing frozen for a frame.
+    //
+    // The range is turned into ids by ONE Python call (`stickerIdsInRange`). Building the list cell
+    // by cell with `model.index()` + `model.data()` cost 2-3 Python round trips PER CELL, and the
+    // whole binding was re-evaluated on every selection change because its dependencies included
+    // `stickers.count` while selection used to notify through `countChanged` (measured: 20
+    // selection
+    // toggles caused 420 `model.data` calls). Selection now has its own notify signal, and the ids
+    // are fetched with a single call.
     // 真正在屏幕上的贴纸，作为 id 列表供卡片自测。
     //
     // 由 `contentY`、单元格高度与列数算出——与扫选命中测试同一套算术——因为视图既没有暴露可用的委托
@@ -115,30 +161,40 @@ Item {
     // 这才是饿死动画器上限、冻住上半屏的原因）。
     //
     // 上下各多含一行，使卡片在滚入之前就已注册，而不是入屏后先冻一帧。
+    //
+    // 区间经"一次" Python 调用（`stickerIdsInRange`）换成 id。逐格用 `model.index()` 加
+    // `model.data()` 构造列表会"每格"付出 2-3 次 Python 往返，而整个绑定在每次选择变化时都会被重算，
+    // 因为其依赖里含 `stickers.count` 而选择过去经 `countChanged` 通知（实测 20 次选择切换导致 420 次
+    // `model.data` 调用）。现在选择有自己的 notify 信号，id 也由一次调用取得。
     readonly property var activeAnimIds: {
         if (!page.app || page.isTextGroup)
             return []
-        var rowsTotal = Math.ceil(page.app.stickers.count
-                                  / Math.max(1, page.gridColumns))
-        var first = Math.max(0, page.gridFirstVisibleRow - 1)
-        var last = Math.min(rowsTotal - 1, page.gridLastVisibleRow + 1)
+        var total = page.app.stickers.count
+        if (!total)
+            return []
+        var cols = page.gridColumns
+        var first = Math.max(0, (page.gridFirstVisibleRow - 1) * cols)
+        var last = Math.min(total - 1, (page.gridLastVisibleRow + 2) * cols - 1)
         if (last < first)
             return []
-        var ids = []
-        var model = page.app.stickers
-        for (var row = first; row <= last; ++row) {
-            for (var col = 0; col < page.gridColumns; ++col) {
-                var index = row * page.gridColumns + col
-                if (index >= model.count)
-                    break
-                ids.push(model.data(model.index(index, 0), page.app.stickerIdRole))
-            }
-        }
-        return ids
+        return page.app.stickerIdsInRange(first, last)
     }
 
+    // Qt's GridView derives its column count as
+    // `floor((width - leftMargin - rightMargin) / cellWidth)` - WITHOUT the cell
+    // spacing. This used to add `cardGap`, so whenever the remainder landed in the
+    // last `cardGap` pixels of a cell the page believed there was one more column
+    // than the view actually had: the in-viewport range shifted by a row (edge
+    // GIFs never registered, so they stayed still) and the drag hit test named the
+    // wrong destination card (wrong column). Measured with cellWidth 108, margins
+    // 8, width 548: the view had 4 columns, this formula said 5.
+    // Qt 的 `GridView` 列数是
+    // `floor((width - leftMargin - rightMargin) / cellWidth)`——"不含"单元格间距。
+    // 这里过去多加了 `cardGap`，于是当余数落在单元格最后 `cardGap` 像素内时，页面认为的列数比视图
+    // 实际多一列：在屏区间整体偏移一行（边缘 GIF 永不注册、因而静止不动），拖拽命中测试也会指错
+    // 目标卡片（错列）。实测 cellWidth 108、边距 8、宽 548：视图是 4 列，此公式给出 5。
     readonly property int gridColumns: Math.max(1, Math.floor(
-        (grid.width - grid.leftMargin - grid.rightMargin + page.cardGap) / grid.cellWidth))
+        (grid.width - grid.leftMargin - grid.rightMargin) / grid.cellWidth))
     readonly property int gridFirstVisibleRow: Math.max(0, Math.floor(
         (grid.contentY - grid.topMargin) / grid.cellHeight))
     readonly property int gridLastVisibleRow: Math.floor(
@@ -155,7 +211,8 @@ Item {
         // Applied IMMEDIATELY, with no hold delay.
         //
         // A previous version waited 280 ms before arming the sweep, copying the original project's
-        // long-press timer. That timer exists there because the original also supports click-and-drag
+        // long-press timer. That timer exists there because the original also supports
+        // click-and-drag
         // to REORDER in the same grid, so a press had to be disambiguated before it could mean
         // "select". Here the two never compete: edit mode disables reordering, and a press in edit
         // mode can only mean "select". Making the user wait for a gesture that has no alternative
@@ -186,7 +243,8 @@ Item {
 
     // Apply the sweep from a SCENE position, used by the pressed card's own move events.
     //
-    // Converting to grid coordinates here instead of in the card keeps the hit test in one place: the
+    // Converting to grid coordinates here instead of in the card keeps the hit test in one
+    // place: the
     // card knows where the pointer is, the page knows which cell that is.
     // 从"场景"坐标应用扫选，供被按下卡片的移动事件调用。
     //
@@ -214,7 +272,8 @@ Item {
 
     // Apply the latch to every index between the previous one and this one.
     //
-    // A fast drag reports positions far apart - a move can jump several cells - so painting only the
+    // A fast drag reports positions far apart - a move can jump several cells - so painting
+    // only the
     // sampled index leaves gaps, which is the "high-frequency drag skips cards" half of the report.
     // Filling the span is what the original's `apply_drag_selection` does with its remembered last
     // position.
@@ -229,12 +288,15 @@ Item {
         var last = page.sweepLastIndex
         // Fill the gap ONLY within one column.
         //
-        // A contiguous index range looks tempting - a fast drag jumps several cells and painting just
+        // A contiguous index range looks tempting - a fast drag jumps several cells and
+        // painting just
         // the sampled one leaves holes - but indices wrap across ROWS: filling 15..25 paints three
-        // whole rows, so dragging down one column would select every card beside it. That is its own
+        // whole rows, so dragging down one column would select every card beside it. That is
+        // its own
         // version of "cards I never touched got selected".
         //
-        // Same column means the indices differ by a whole number of rows, so the span between them is
+        // Same column means the indices differ by a whole number of rows, so the span between
+        // them is
         // exactly the cells the pointer passed through.
         // 只在"同一列"内填补空隙。
         //
@@ -250,7 +312,8 @@ Item {
         var hi = sameColumn ? Math.max(last, index) : index
         // Step by a ROW (one column count), not by one.
         //
-        // Adding one walks into the neighbouring columns - the same over-selection the block comment
+        // Adding one walks into the neighbouring columns - the same over-selection the block
+        // comment
         // above warns about, reintroduced by the loop increment. One row is `cols` indices, which
         // stays in the column the pointer is in.
         // 按"一行"（一个列数）步进，而不是按一。
@@ -302,10 +365,63 @@ Item {
     property int dragStickerId: -1
     property int dropIndex: -1
     property bool dropAfter: false
+    // `insert` moves the cards between the drop point; `swap` exchanges the two cards. The
+    // cursor decides:
+    // near an edge of a card the gesture reads as "put it here", over the middle as "exchange
+    // these two".
+    // `insert` 会把卡片挪到落点之间；`swap` 交换两张卡片。由光标决定：靠近某张卡片边缘读作"放在这里"，
+    // 落在正中读作"这两张互换"。
+    property string dropMode: "insert"
+    // How much of a card counts as its middle. 0.30..0.70 is deliberately generous: an insert
+    // is easier to
+    // undo by trying again than a swap is to notice, and the edges still give a usable strip.
+    // 卡片多大范围算"正中"。0.30..0.70 刻意给得宽松：插错了重试一次即可，而"该交换却插入了"不容易被察觉，
+    // 边缘仍留有可用的条带。
+    readonly property real swapBandMin: 0.30
+    readonly property real swapBandMax: 0.70
+    // The INSERT band: the outer 30% of a cell on each axis, which includes the gap between
+    // cells. A cursor
+    // in that band is an insert; the remaining middle 40% is a swap. Stated as a collision
+    // zone rather than
+    // as "near the edge" because the latter was never measurable and the insert indicator felt
+    // random.
+    // 插入带：单元格每个轴上外侧的 30%，其中包含卡片之间的间隙。光标落在该带即为插入；剩下的中间 40% 为
+    // 交换。把它写成"碰撞区"而不是"靠近边缘"，因为后者从来不可度量，插入指示条因此显得随机。
+    readonly property real insertBand: 0.30
+    // True when the pending insert is on the card's TOP or BOTTOM edge, which draws a
+    // horizontal bar
+    // instead of the vertical one.
+    // 当待定的插入位于卡片"上/下"边缘时为真，此时画横条而不是竖条。
+    property bool dropVertical: false
+    // The dragged card's size, so the in-scene ghost can be scaled like the card it left.
+    // 被拖卡片的尺寸，使场景内的"幽灵"能像它离开的那张卡片一样缩放。
+    property real dragCardWidth: 96
+    property real dragCardHeight: 96
+    // The picture to draw in the ghost, taken from the card that started the drag.
+    // 幽灵要绘制的图片，取自开始拖拽的那张卡片。
+    property string dragPreviewUrl: ""
+    // Where the ghost draws, in this page's coordinates, taken from the last scene position the drag
+    // reported (the heartbeat keeps this alive while the pointer is still).
+    // "幽灵"在本页面坐标系中的位置，取自拖拽最后报告的场景坐标（心跳在指针静止时保持它存活）。
+    readonly property point dragScenePoint: {
+        var scene = page.Window.window ? page.Window.window.contentItem : null
+        if (!scene)
+            return Qt.point(0, 0)
+        return page.mapFromItem(scene, page.dragSceneX, page.dragSceneY)
+    }
+
+    // The last position a drag reported, kept so the heartbeat below has something to send
+    // while the
+    // pointer is stationary.
+    // 拖拽最后报告的位置，供下面的心跳在指针静止时继续发送。
+    property real dragSceneX: 0
+    property real dragSceneY: 0
 
     function updateDropTarget(sceneX, sceneY) {
         if (page.dragStickerId < 0)
             return
+        page.dragSceneX = sceneX
+        page.dragSceneY = sceneY
         if (page.isTextGroup)
             page._hitTestMasonry(sceneX, sceneY)
         else
@@ -317,69 +433,255 @@ Item {
                 && page.app && page.dropIndex < page.app.stickers.count) {
             var row = page.app.stickers.row(page.dropIndex)
             if (row && row.id !== undefined && row.id !== page.dragStickerId) {
-                if (page.dropAfter)
-                    page.app.reorderStickerAfter(page.dragStickerId, row.id)
+                // The COLUMN COUNT goes with the request: the store is column-major while the
+                // grid is
+                // row-major, so a reorder is only well-defined once the store knows how the
+                // visual order is
+                // folded into columns. See `Bridge._reorder_sticker`.
+                // 请求里带上"列数"：存储是列主序而网格是行主序，因此只有在存储层知道视觉顺序如何折进列之后，
+                // 重排才是良定义的。见 `Bridge._reorder_sticker`。
+                if (page.dropMode === "swap")
+                    page.app.swapSticker(page.dragStickerId, row.id, page.gridColumns)
+                else if (page.dropAfter)
+                    page.app.reorderStickerAfter(page.dragStickerId, row.id,
+                                                 page.gridColumns)
                 else
-                    page.app.reorderSticker(page.dragStickerId, row.id)
+                    page.app.reorderSticker(page.dragStickerId, row.id, page.gridColumns)
             }
         }
         page.dragStickerId = -1
         page.dropIndex = -1
+        page.dropMode = "insert"
+    }
+
+    function blankMenuAllowed(sceneX, sceneY) {
+        // Should a right-click at this scene point open the arrange menu?
+        //
+        // A named function rather than inline logic inside the MouseArea, so a check can ask
+        // the SAME
+        // question the gesture asks (synthetic mouse events do not travel through QML's
+        // delivery in the
+        // offscreen test environment, so the decision - not the delivery - is what is testable).
+        // 该场景坐标处的右键是否应打开整理菜单？
+        //
+        // 用命名函数而不是把逻辑写在 MouseArea 里，使检查能问"手势问的同一个问题"（在离屏测试环境中合成鼠标
+        // 事件不会经过 QML 的投递，因此可测的是"判定"，而不是"投递"）。
+        return page.app !== null && page.app !== undefined
+                && !page.cardAt(sceneX, sceneY)
+    }
+
+    function cardAt(sceneX, sceneY) {
+        // True when a CARD is under a window-content point.
+        //
+        // The arrange menu is raised only where there is no card, so this cannot be a rough
+        // rectangle: it
+        // has to use the same geometry as the drop hit test, including the gap strip at the
+        // end of each
+        // cell (which belongs to the blank space, not to the card).
+        // 窗口内容坐标下"有卡片"时为真。
+        //
+        // 整理菜单只在"没有卡片"的地方弹出，因此这里不能是粗略矩形：必须使用与放置命中测试相同的几何，
+        // 包括每个单元格尾部属于空白、而不属于卡片的那条间隙。
+        var scene = page.Window.window ? page.Window.window.contentItem : null
+        if (!scene || !page.app || !page.app.stickers)
+            return false
+        if (page.isTextGroup) {
+            var m = masonryRow.mapFromItem(scene, sceneX, sceneY)
+            var column = masonryRow.childAt(m.x, m.y)
+            if (!column)
+                return false
+            var local = column.mapFromItem(masonryRow, m.x, m.y)
+            return column.childAt(local.x, local.y) !== null
+        }
+        var p = grid.mapFromItem(scene, sceneX, sceneY)
+        // Same margin rule as `_hitTestGrid`: `contentX` already contains the margin.
+        // 与 `_hitTestGrid` 相同的 margin 规则：`contentX` 已包含 margin。
+        var cx = p.x + grid.contentX
+        var cy = p.y + grid.contentY
+        if (cx < 0 || cy < 0)
+            return false
+        var col = Math.floor(cx / grid.cellWidth)
+        var row = Math.floor(cy / grid.cellHeight)
+        var withinX = cx - col * grid.cellWidth
+        var withinY = cy - row * grid.cellHeight
+        if (withinX > grid.cellWidth - page.cardGap
+                || withinY > grid.cellHeight - page.cardGap)
+            return false
+        return row * page.gridColumns + col < page.app.stickers.count
     }
 
     function _hitTestGrid(sceneX, sceneY) {
-        // Map the cursor into the grid's CONTENT coordinates and read off the
-        // cell: uniform cells make this pure arithmetic.
-        // 把光标映射到网格"内容"坐标后直接读出单元格：均匀单元格使其成为纯算术。
+        // Collision zones, not "how close to the centre does it feel".
+        //
+        //   * the middle 40% of a cell (30%..70% on BOTH axes) - SWAP the two cards;
+        // * the outer 30% of a cell on EITHER axis - INSERT, on the horizontal or vertical
+        // edge the
+        // cursor is nearest to. The cell includes the inter-card gap, so "between two cards"
+        // and "at the
+        //     edge of a card" are one and the same zone;
+        // * past the last card - insert at the end; above/left of the content - insert at the
+        // beginning.
+        //
+        // Every position therefore resolves to exactly one of the two gestures, which is what
+        // makes the
+        // insert indicator appear every time the cursor is near a boundary instead of only
+        // sometimes.
+        // 碰撞区，而不是"感觉离中心多近"。
+        //
+        //   * 单元格中间 40%（两个轴都取 30%..70%）→ "交换"两张卡片；
+        //   * 任一轴落在单元格外侧 30% → "插入"，画在光标最近的那条水平或竖直边上。单元格包含卡片间间隙，
+        //     因此"两张卡片之间"与"卡片边缘"是同一个区；
+        //   * 越过最后一张 → 插到最后；位于内容之上/之左 → 插到最前。
+        //
+        // 于是每个位置都恰好解析为两种手势之一——这正是"光标靠近边界时插入指示条每次都出现"的原因。
         var scene = page.Window.window ? page.Window.window.contentItem : null
-        if (!scene)
+        if (!scene || !page.app || !page.app.stickers)
             return
-        var p = grid.mapFromItem(scene, sceneX, sceneY)
-        var cellW = grid.cellWidth
-        var cellH = grid.cellHeight
-        var cols = Math.max(1, Math.floor(
-                            (grid.width - 2 * page.gridMargin + page.cardGap)
-                            / cellW))
-        var cx = p.x - page.gridMargin + grid.contentX
-        var cy = p.y - page.gridMargin + grid.contentY
-        var col = Math.floor(cx / cellW)
-        var row = Math.floor(cy / cellH)
-        if (col < 0 || row < 0) {
+        var count = page.app.stickers.count
+        if (count <= 0) {
             page.dropIndex = -1
             return
         }
+        var p = grid.mapFromItem(scene, sceneX, sceneY)
+        var cellW = grid.cellWidth
+        var cellH = grid.cellHeight
+        var cols = page.gridColumns
+        // Margin is counted ONCE, by `contentX`/`contentY`: a GridView with a margin reports
+        // `contentX === -leftMargin` at the start.
+        // margin 只由 `contentX`/`contentY` 计入一次：带 margin 的 GridView 在起点时 `contentX === -leftMargin`。
+        var cx = p.x + grid.contentX
+        var cy = p.y + grid.contentY
+        if (cx < 0 || cy < 0) {
+            page.dropIndex = 0
+            page.dropAfter = false
+            page.dropVertical = false
+            page.dropMode = "insert"
+            return
+        }
+        var col = Math.floor(cx / cellW)
+        var row = Math.floor(cy / cellH)
         var index = row * cols + col
-        if (index >= page.app.stickers.count)
-            index = page.app.stickers.count - 1
+        if (index >= count) {
+            page.dropIndex = count - 1
+            page.dropAfter = true
+            page.dropVertical = false
+            page.dropMode = "insert"
+            return
+        }
+        var fx = (cx - col * cellW) / cellW
+        var fy = (cy - row * cellH) / cellH
+        var horizontalEdge = fx < page.insertBand || fx > 1 - page.insertBand
+        var verticalEdge = fy < page.insertBand || fy > 1 - page.insertBand
         page.dropIndex = index
-        // Left/right half of the CARD area (the cell's trailing strip is gap).
-        // 卡片区域的左/右半（单元格尾部是间隙）。
-        var cardWidth = cellW - page.cardGap
-        page.dropAfter = (cx - col * cellW) > cardWidth / 2
+        if (!horizontalEdge && !verticalEdge) {
+            page.dropAfter = false
+            page.dropVertical = false
+            page.dropMode = "swap"
+            return
+        }
+        // Both bands can be hit at a corner; the axis whose edge is CLOSEST wins, so a corner
+        // reads as
+        // "top" or "left" rather than flipping back and forth.
+        // 角落会同时命中两条带；由"更近的那条边"决定，使角落读作"上"或"左"，而不是来回跳。
+        var distanceX = Math.min(fx, 1 - fx)
+        var distanceY = Math.min(fy, 1 - fy)
+        if (distanceY <= distanceX) {
+            page.dropVertical = true
+            page.dropAfter = fy > 0.5
+        } else {
+            page.dropVertical = false
+            page.dropAfter = fx > 0.5
+        }
+        page.dropMode = "insert"
     }
 
     function _hitTestMasonry(sceneX, sceneY) {
-        // Masonry columns have per-card heights, so arithmetic is out; `childAt`
-        // walks the Row → Column → card chain and the card reports its row.
-        // 瀑布流各卡高度不同，算术不可用；用 `childAt` 走 Row → Column → 卡片链，
-        // 卡片上报自己的行号。
+        // The same collision zones as the grid, on a card instead of a cell: the middle 40%
+        // swaps, the
+        // outer 30% inserts on the nearest edge. Cards are stacked with a gap between them,
+        // and that gap is
+        // inside the outer band, so dropping BETWEEN two text cards is an insert rather than a
+        // no-op.
+        // 与网格相同的碰撞区，只是作用在卡片而不是单元格上：中间 40% 交换，外侧 30% 按最近的边插入。卡片之间
+        // 留有间隙，而该间隙落在外侧带内，因此在两张文字卡之间放下是"插入"而不是空操作。
         var scene = page.Window.window ? page.Window.window.contentItem : null
-        if (!scene)
+        if (!scene || !page.app || !page.app.stickers)
             return
         var p = masonryRow.mapFromItem(scene, sceneX, sceneY)
         var column = masonryRow.childAt(p.x, p.y)
-        var index = -1
-        var after = false
-        if (column) {
-            var local = column.mapFromItem(masonryRow, p.x, p.y)
-            var card = column.childAt(local.x, local.y)
-            if (card) {
-                index = card.modelRow
-                after = local.y > card.y + card.height / 2
+        if (!column) {
+            var best = null
+            var bestDistance = -1
+            for (var i = 0; i < masonryRow.children.length; i++) {
+                var candidate = masonryRow.children[i]
+                var dx = 0
+                if (p.x < candidate.x)
+                    dx = candidate.x - p.x
+                else if (p.x > candidate.x + candidate.width)
+                    dx = p.x - (candidate.x + candidate.width)
+                if (bestDistance < 0 || dx < bestDistance) {
+                    bestDistance = dx
+                    best = candidate
+                }
             }
+            column = best
+        }
+        if (!column) {
+            page.dropIndex = -1
+            page.dropMode = "insert"
+            return
+        }
+        var local = column.mapFromItem(masonryRow, p.x, p.y)
+        var cards = column.children
+        var index = -1
+        var after = true
+        var mode = "insert"
+        var vertical = true
+        for (var c = 0; c < cards.length; c++) {
+            var child = cards[c]
+            if (local.y < child.y + child.height) {
+                index = child.modelRow
+                var fx = (local.x - child.x) / Math.max(1, child.width)
+                var fy = (local.y - child.y) / Math.max(1, child.height)
+                var horizontalEdge = fx < page.insertBand || fx > 1 - page.insertBand
+                var verticalEdge = fy < page.insertBand || fy > 1 - page.insertBand
+                if (horizontalEdge && verticalEdge) {
+                    // Nearest edge wins, exactly as in the grid.
+                    // 最近的那条边胜出，与网格一致。
+                    if (Math.min(fy, 1 - fy) <= Math.min(fx, 1 - fx)) {
+                        vertical = true
+                        after = fy > 0.5
+                    } else {
+                        vertical = false
+                        after = fx > 0.5
+                    }
+                    mode = "insert"
+                } else if (horizontalEdge) {
+                    vertical = false
+                    after = fx > 0.5
+                    mode = "insert"
+                } else if (verticalEdge) {
+                    vertical = true
+                    after = fy > 0.5
+                    mode = "insert"
+                } else {
+                    mode = "swap"
+                    after = false
+                    vertical = false
+                }
+                break
+            }
+        }
+        if (index < 0 && cards.length > 0) {
+            index = cards[cards.length - 1].modelRow
+            after = true
+            mode = "insert"
+            vertical = true
         }
         page.dropIndex = index
         page.dropAfter = after
+        page.dropVertical = vertical
+        page.dropMode = mode
     }
 
     // A text group renders as masonry columns; everything else is the grid.
@@ -410,10 +712,83 @@ Item {
     onWidthChanged: viewportTimer.restart()
     Component.onCompleted: if (page.app) page.app.setViewportWidth(page.width)
 
+    // Keep the floating preview alive while a drag is in progress.
+    //
+    // The preview window hides itself when no position report arrives for a few hundred
+    // milliseconds, which is
+    // what stops a preview left behind by a dead gesture from freezing on screen forever. But
+    // a user who HOLDS
+    // a card still also stops reporting, and the preview must not vanish under their cursor -
+    // so the page
+    // repeats the last position for as long as a drag is open. When the drag really dies (the
+    // delegate is
+    // destroyed, the grab is lost) nothing stops this timer, `dragStickerId` returns to -1 and
+    // the heartbeat
+    // ends with it.
+    // 拖拽进行期间让悬浮预览保持存活。
+    //
+    // 预览窗在数毫秒没有收到位置报告时会自行隐藏，这正是"死掉的手势不会把预览永久冻在屏幕上"的机制。但用户
+    // "按住卡片不动"时同样不再报告位置，而预览不能在他光标下消失——因此页面在拖拽打开期间重复发送最后的位置。
+    // 当拖拽真正死掉（委托被销毁、抓取丢失）时，`dragStickerId` 回到 -1，心跳随之停止。
+    Timer {
+        id: dragHeartbeat
+        interval: 120
+        repeat: true
+        // Nothing to call any more: the ghost reads `dragScenePoint`, so keeping the drag open is
+        // enough.
+        // 不再需要调用任何东西：幽灵读取 `dragScenePoint`，因此"拖拽仍然打开"就足够了。
+        running: false
+    }
+
+    // Keep the SCROLL POSITION across a library reload.
+    //
+    // Reordering a card goes through the store and then notifies "library", which reloads the
+    // sticker model.
+    // A `GridView`/`ListView` resets `contentY` when its model is replaced, so dropping a card
+    // anywhere but
+    // the first row teleported the view back to the top - the reported "after swapping
+    // positions the page
+    // jumps back to the very top". Remembering the offset and re-applying it on the next
+    // event-loop turn is
+    // what makes a reorder feel like the card moved and nothing else did.
+    // 让"素材库重载"不丢失滚动位置。
+    //
+    // 重排一张卡片会经存储层修改并通知 "library"，随后重载贴纸模型。`GridView`/`ListView` 在模型被替换时
+    // 会重置 `contentY`，因此在第一行之外的任何地方放下卡片都会把视图瞬移回顶部——正是被报告的"调换位置后
+    // 页面默认回到最顶端"。记住偏移量并在下一个事件循环回合重新应用，才让"重排"读起来是卡片动了、别的没动。
+    property real pendingScrollY: -1
+    property real pendingScrollX: 0
     Timer {
         id: viewportTimer
         interval: 150
         onTriggered: if (page.app) page.app.setViewportWidth(page.width)
+    }
+    Connections {
+        target: page.app
+        // BEFORE the models are replaced: read the offset while it is still real.
+        // 在模型被替换"之前"读取偏移，此时它还是真实的。
+        function onLibraryAboutToChange() {
+            if (page.pendingScrollY >= 0)
+                return
+            var view = page.isTextGroup ? masonry : grid
+            page.pendingScrollY = view.contentY
+            page.pendingScrollX = view.contentX
+            scrollRestorer.restart()
+        }
+    }
+    Timer {
+        id: scrollRestorer
+        interval: 0
+        onTriggered: {
+            if (page.pendingScrollY < 0)
+                return
+            var view = page.isTextGroup ? masonry : grid
+            var maxY = Math.max(0, view.contentHeight - view.height)
+            var maxX = Math.max(0, view.contentWidth - view.width)
+            view.contentY = Math.max(0, Math.min(page.pendingScrollY, maxY))
+            view.contentX = Math.max(0, Math.min(page.pendingScrollX, maxX))
+            page.pendingScrollY = -1
+        }
     }
 
     // A group switch drops edit mode and any in-flight drag, matching the
@@ -452,7 +827,7 @@ Item {
             cellWidth: (page.app ? page.cardSize * page.app.cardScale
                                  : page.cardSize) + page.cardGap
             cellHeight: (page.app ? page.cardSize * page.app.cardScale
-                                  : page.cardSize) + page.nameStrip + page.cardGap
+                                  : page.cardSize) + page.nameHeight + page.cardGap
             leftMargin: page.gridMargin
             topMargin: page.gridMargin
             rightMargin: page.gridMargin
@@ -460,15 +835,20 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
             // NO FLICKING WHILE EDITING.
             //
-            // This is the bug that made drag-selection feel broken in two ways at once. A `GridView` is a
-            // `Flickable`, and a `Flickable` steals a press-and-drag once it passes its threshold - so
-            // dragging across cards scrolled the PAGE instead of painting the selection, and the few
-            // events the sweep did receive arrived after the steal, which reads as "does not follow the
+            // This is the bug that made drag-selection feel broken in two ways at once. A
+            // `GridView` is a
+            // `Flickable`, and a `Flickable` steals a press-and-drag once it passes its
+            // threshold - so
+            // dragging across cards scrolled the PAGE instead of painting the selection, and
+            // the few
+            // events the sweep did receive arrived after the steal, which reads as "does not
+            // follow the
             // pointer".
             //
             // In edit mode a press can only mean "select", and there is no second gesture to
             // disambiguate against, so the flick is simply switched off. The wheel still scrolls
-            // (`WheelHandler` below is unaffected by `interactive`), which is how a list this dense is
+            // (`WheelHandler` below is unaffected by `interactive`), which is how a list this
+            // dense is
             // scrolled anyway once a drag belongs to selection.
             // 编辑时不可滑动。
             //
@@ -479,21 +859,79 @@ Item {
             // 编辑模式下按下只可能表示"选择"，也没有第二种手势需要消歧，因此直接关掉滑动。滚轮仍可滚动
             // （下方的 `WheelHandler` 不受 `interactive` 影响）——而当拖动被划归选择之后，滚轮本来就是
             // 这种密集列表的滚动方式。
-            interactive: !page.editMode
-            // Plain wheel scrolling follows the hand: one notch moves the content
-            // by the delta directly, instead of the Flickable's slow default
-            // glide. Alt+wheel is handled by the window filter on the Python
-            // side and never reaches here.
-            // 普通滚轮"跟手"：一格滚轮按增量直接移动内容，而非 Flickable 缓慢的默认
-            // 滑动。Alt+滚轮由 Python 侧的窗口过滤器处理，不会到达这里。
+            // NO page dragging, in any mode.
+            //
+            // Dragging empty space used to scroll the page, which made every "I meant to drag
+            // a card but
+            // started a pixel off it" move the whole library instead - and near the edges of
+            // the window the
+            // flick fought the drop indicator. Scrolling is the wheel's job here (the
+            // `WheelHandler` below is
+            // unaffected by `interactive`), plus the scroll bar, so nothing is lost: the page
+            // is not a
+            // document to be panned.
+            // 任何模式下都"不允许"拖动整页。
+            //
+            // 拖动空白过去会滚动页面，于是每一次"想拖卡片但起点偏了一个像素"都变成移动整个素材库——在窗口边缘
+            // 这种滑动还会与放置指示互相打架。这里的滚动交给滚轮（下方的 `WheelHandler` 不受 `interactive`
+            // 影响）与滚动条，因此没有损失：这一页不是需要平移的文档。
+            interactive: false
+            // A drag belongs to the user, not to a wheel animation that happens to be running.
+            // 拖动属于用户，不属于恰好还在运行的滚轮动画。
+            onMovementStarted: gridScroll.stop()
+            // SMOOTH wheel scrolling.
+            //
+            // The handler used to assign `contentY` directly, so one notch jumped the grid by
+            // the whole
+            // `angleDelta` (120 px) inside a single frame. The position was right and the
+            // motion was
+            // jarring: on a library taller than the window it reads as the page teleporting,
+            // and a quick
+            // burst of notches arrives as a series of discrete jumps rather than as scrolling.
+            //
+            // It now animates to the target with an out-cubic curve, restarting from the
+            // CURRENT position
+            // on every event, so consecutive notches merge into one continuous motion and the
+            // distance per
+            // notch is unchanged - only the interpolation is new. `cancelFlick` first, because
+            // a wheel
+            // arriving during a drag-flick would otherwise fight the flick's velocity.
+            // 平滑滚轮滚动。
+            //
+            // 该处理器过去直接赋值 `contentY`，于是"一格"滚轮在一帧之内就跳完整个 `angleDelta`（120px）。
+            // 位置是对的，运动却刺眼：在比窗口更高的素材库上，这读作页面瞬移；而快速连滚几格是一连串离散
+            // 跳跃，而不是滚动。
+            //
+            // 现在它以 out-cubic 曲线动画到目标，且每次事件都从"当前位置"重启，因此连续几格会连成一次连续
+            // 运动，每格的距离不变——新增的只有插值。先调 `cancelFlick`，否则在一次拖动惯性中到达的滚轮会
+            // 与惯性速度互相角力。
             WheelHandler {
                 acceptedModifiers: Qt.NoModifier
                 onWheel: function (event) {
                     var max = Math.max(0, grid.contentHeight - grid.height)
-                    grid.contentY = Math.max(0, Math.min(
-                        max, grid.contentY - event.angleDelta.y))
+                    // One notch travels `angleDelta * sensitivity`: the platform decides the
+                    // impulse, the
+                    // setting decides how far it carries. Guarded, because the page is
+                    // evaluated while
+                    // `app` may still be unset.
+                    // 一格行进 `angleDelta * 灵敏度`：平台给出冲量，设置决定它走多远。带防护，因为页面
+                    // 求值时 `app` 可能尚未赋值。
+                    var step = event.angleDelta.y
+                               * (page.app ? page.app.scrollSensitivity : 1.0)
+                    var target = Math.max(0, Math.min(max, grid.contentY - step))
+                    grid.cancelFlick()
+                    gridScroll.stop()
+                    gridScroll.to = target
+                    gridScroll.start()
                     event.accepted = true
                 }
+            }
+            NumberAnimation {
+                id: gridScroll
+                target: grid
+                property: "contentY"
+                duration: theme.uiMetrics.uiWheelScrollMs
+                easing.type: Easing.OutCubic
             }
             ScrollBar.vertical: UiScrollBar {
                 policy: ScrollBar.AsNeeded
@@ -571,7 +1009,8 @@ Item {
                 function applyAt(px, py) {
                     if (!page.app || !grid.model)
                         return
-                    // Same content-coordinate rule as `page.sweepAt`: these are VIEWPORT coordinates
+                    // Same content-coordinate rule as `page.sweepAt`: these are VIEWPORT
+                    // coordinates
                     // and `indexAt` wants content ones, so the offsets must be added or a scrolled
                     // grid resolves every point to a row near the top.
                     // 与 `page.sweepAt` 相同的内容坐标规则：这里是"视口"坐标而 `indexAt` 要"内容"坐标，
@@ -622,7 +1061,7 @@ Item {
                                  : page.cardSize
                 height: (page.app ? page.cardSize * page.app.cardScale
                                   : page.cardSize)
-                        + (page.app && page.app.showNames ? page.nameStrip : 0)
+                        + page.nameHeight
 
                 StickerCard {
                     id: cardBody
@@ -637,6 +1076,7 @@ Item {
                     source: cardSlot.source
                     isText: cardSlot.isText
                     textContent: cardSlot.textContent
+                    highlightKeyword: page.app ? page.app.keyword : ""
                     isSelected: cardSlot.isSelected
                     cardSize: page.app ? page.cardSize * page.app.cardScale
                                        : page.cardSize
@@ -647,7 +1087,6 @@ Item {
                     editMode: page.editMode
                     reorderEnabled: page.reorderEnabled
                     dragStickerId: page.dragStickerId
-                    dragTarget: cardSlot
                     // The animator decodes from a FILESYSTEM path, not from the
                     // `file://` URL the Image shows. Without this binding the
                     // path stays empty and every GIF plays as a still.
@@ -658,12 +1097,29 @@ Item {
                                  ? page.Window.window.contentItem : null
 
                     onActivated: function (id) { page.app.sendSticker(id) }
-                    onDragStarted: function (id) { page.dragStickerId = id }
+                    onDragStarted: function (id, sx, sy) {
+                        page.dragStickerId = id
+                        page.dragSceneX = sx
+                        page.dragSceneY = sy
+                        page.dragCardWidth = cardSlot.width
+                        page.dragCardHeight = cardSlot.height
+                        page.dragPreviewUrl = url
+                    }
                     onDragMoved: function (id, sx, sy) {
                         page.updateDropTarget(sx, sy)
                     }
                     onDragEnded: function (id, sx, sy) {
+                        // Recompute from the RELEASE point, not from whatever the last move
+                        // event left:
+                        // a fast drag otherwise finishes on a stale target, which is the reported
+                        // "insert works purely by luck".
+                        // 用"松开点"重新计算，而不是沿用最后一次移动事件留下的目标：否则快速拖拽会落在
+                        // 过期的目标上——这正是被报告的"插入纯靠运气"。
+                        page.updateDropTarget(sx, sy)
                         page.finishDrag()
+                    }
+                    onExternalDragRequested: function (id) {
+                        page.app.startFileDrag(id)
                     }
                     onContextRequested: function (id, sx, sy) {
                         cardMenu.openFor(id, sx, sy)
@@ -679,10 +1135,68 @@ Item {
                 // the original's separator line.
                 // 插入指示条：放置目标前缘或后缘上的 3px 强调色竖条，是原版分界线的
                 // 网格模式对应物。
-                Rectangle {
-                    visible: page.dropIndex === cardSlot.modelRow
+                // The SWAP gesture marks the whole card with FOUR EDGE STRIPS, never a filled
+                // rectangle.
+                //
+                // The first version used `Rectangle { color: "transparent"; border... }` and
+                // was reported as
+                // "the card turned all white": a single rectangle whose fill is transparent
+                // still reads as a
+                // surface, and any styling slip (or a border drawn at a fractional device
+                // pixel on a large
+                // DPI) turns it into a white slab over the picture. Four strips cannot fill
+                // anything.
+                // `swap` 手势用"四条边"标出整张卡片，绝不用填充矩形。
+                //
+                // 第一版是 `Rectangle { color: "transparent"; border... }`，被报告为"卡片直接变成全白"：一个
+                // 填充透明的单一矩形读起来仍像一块表面，任何样式失误（或在高 DPI 下按小数像素画出的边框）都会
+                // 让它变成盖住图片的白块。四条细条不可能填充任何东西。
+                Item {
+                    anchors.fill: parent
+                    visible: page.dropMode === "swap"
+                             && page.dropIndex === cardSlot.modelRow
                              && page.dragStickerId >= 0
                              && page.dragStickerId !== cardSlot.stickerId
+
+                    Rectangle {
+                        width: 2
+                        height: parent.height
+                        color: theme.uiColors.foreground
+                        anchors.left: parent.left
+                    }
+                    Rectangle {
+                        width: 2
+                        height: parent.height
+                        color: theme.uiColors.foreground
+                        anchors.right: parent.right
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 2
+                        color: theme.uiColors.foreground
+                        anchors.top: parent.top
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 2
+                        color: theme.uiColors.foreground
+                        anchors.bottom: parent.bottom
+                    }
+                }
+
+                // The insert marker follows the EDGE the collision band picked: a vertical bar
+                // for a
+                // left/right edge, a horizontal bar for a top/bottom one. Drawing only the
+                // vertical bar is
+                // why an insert aimed at a row boundary looked like it had not registered.
+                // 插入标记跟随碰撞带选中的"那条边"：左右边画竖条，上下边画横条。只画竖条正是"对着行边界插入
+                // 却像没生效"的原因。
+                Rectangle {
+                    visible: page.dropMode === "insert"
+                             && page.dropIndex === cardSlot.modelRow
+                             && page.dragStickerId >= 0
+                             && page.dragStickerId !== cardSlot.stickerId
+                             && !page.dropVertical
                     width: 3
                     height: parent.height
                     radius: 1
@@ -692,6 +1206,22 @@ Item {
                     anchors.right: page.dropAfter ? parent.right : undefined
                     anchors.rightMargin: page.dropAfter
                                          ? -page.cardGap / 2 - 1 : 0
+                }
+
+                Rectangle {
+                    visible: page.dropMode === "insert"
+                             && page.dropIndex === cardSlot.modelRow
+                             && page.dragStickerId >= 0
+                             && page.dragStickerId !== cardSlot.stickerId
+                             && page.dropVertical
+                    width: parent.width
+                    height: 3
+                    radius: 1
+                    color: theme.uiColors.foreground
+                    anchors.top: page.dropAfter ? undefined : parent.top
+                    anchors.topMargin: page.dropAfter ? 0 : -page.cardGap / 2 - 1
+                    anchors.bottom: page.dropAfter ? parent.bottom : undefined
+                    anchors.bottomMargin: page.dropAfter ? -page.cardGap / 2 - 1 : 0
                 }
             }
 
@@ -734,17 +1264,58 @@ Item {
             contentWidth: masonryRow.width + 2 * page.gridMargin
             contentHeight: masonryRow.height + 2 * page.gridMargin
             boundsBehavior: Flickable.StopAtBounds
-            // Same rule as the grid: a drag in edit mode belongs to the selection, not to the scroll.
+            // Same rule as the grid: a drag in edit mode belongs to the selection, not to the
+            // scroll.
             // 与网格同一条规则：编辑模式下的拖动属于选择，不属于滚动。
-            interactive: !page.editMode
+            // NO page dragging, in any mode.
+            //
+            // Dragging empty space used to scroll the page, which made every "I meant to drag
+            // a card but
+            // started a pixel off it" move the whole library instead - and near the edges of
+            // the window the
+            // flick fought the drop indicator. Scrolling is the wheel's job here (the
+            // `WheelHandler` below is
+            // unaffected by `interactive`), plus the scroll bar, so nothing is lost: the page
+            // is not a
+            // document to be panned.
+            // 任何模式下都"不允许"拖动整页。
+            //
+            // 拖动空白过去会滚动页面，于是每一次"想拖卡片但起点偏了一个像素"都变成移动整个素材库——在窗口边缘
+            // 这种滑动还会与放置指示互相打架。这里的滚动交给滚轮（下方的 `WheelHandler` 不受 `interactive`
+            // 影响）与滚动条，因此没有损失：这一页不是需要平移的文档。
+            interactive: false
+            // A drag belongs to the user, not to a wheel animation that happens to be running.
+            // 拖动属于用户，不属于恰好还在运行的滚轮动画。
+            onMovementStarted: masonryScroll.stop()
+            // Smooth wheel scrolling, identical to the grid's: same curve, same token, same
+            // restart-from-
+            // here behaviour so a burst of notches merges into one glide. `cancelFlick` first,
+            // for the same
+            // reason as the grid.
+            // 平滑滚轮滚动，与网格完全相同：同一条曲线、同一个令牌、同样"从当前位置重启"的行为，使连续几格
+            // 合成一次滑行。先调 `cancelFlick`，理由同网格。
             WheelHandler {
                 acceptedModifiers: Qt.NoModifier
                 onWheel: function (event) {
                     var max = Math.max(0, masonry.contentHeight - masonry.height)
-                    masonry.contentY = Math.max(0, Math.min(
-                        max, masonry.contentY - event.angleDelta.y))
+                    // Same scaling rule as the grid.
+                    // 与网格相同的缩放规则。
+                    var step = event.angleDelta.y
+                               * (page.app ? page.app.scrollSensitivity : 1.0)
+                    var target = Math.max(0, Math.min(max, masonry.contentY - step))
+                    masonry.cancelFlick()
+                    masonryScroll.stop()
+                    masonryScroll.to = target
+                    masonryScroll.start()
                     event.accepted = true
                 }
+            }
+            NumberAnimation {
+                id: masonryScroll
+                target: masonry
+                property: "contentY"
+                duration: theme.uiMetrics.uiWheelScrollMs
+                easing.type: Easing.OutCubic
             }
             ScrollBar.vertical: UiScrollBar {
                 policy: ScrollBar.AsNeeded
@@ -801,6 +1372,7 @@ Item {
                                     source: textSlot.source
                                     isText: textSlot.isText
                                     textContent: textSlot.textContent
+                                    highlightKeyword: page.app ? page.app.keyword : ""
                                     isSelected: textSlot.isSelected
                                     cardWidth: parent.width
                                     textLimitSingle: page.app
@@ -811,7 +1383,6 @@ Item {
                                     editMode: page.editMode
                                     reorderEnabled: page.reorderEnabled
                                     dragStickerId: page.dragStickerId
-                                    dragTarget: textSlot
                                     path: page.app.filePathOf(textSlot.stickerId)
                                     positionRoot: page.Window.window
                                                  ? page.Window.window.contentItem
@@ -820,13 +1391,26 @@ Item {
                                     onActivated: function (id) {
                                         page.app.sendSticker(id)
                                     }
-                                    onDragStarted: function (id) {
+                                    onDragStarted: function (id, sx, sy) {
                                         page.dragStickerId = id
+                                        page.dragSceneX = sx
+                                        page.dragSceneY = sy
+                                        page.dragCardWidth = textSlot.width
+                                        page.dragCardHeight = textSlot.height
+                                        page.dragPreviewUrl = url
                                     }
                                     onDragMoved: function (id, sx, sy) {
                                         page.updateDropTarget(sx, sy)
                                     }
                                     onDragEnded: function (id, sx, sy) {
+                                        // Recompute from the RELEASE point, not from whatever
+                                        // the last move event left:
+                                        // a fast drag otherwise finishes on a stale target,
+                                        // which is the reported
+                                        // "insert works purely by luck".
+                                        // 用"松开点"重新计算，而不是沿用最后一次移动事件留下的目标：否则快速拖拽会落在
+                                        // 过期的目标上——这正是被报告的"插入纯靠运气"。
+                                        page.updateDropTarget(sx, sy)
                                         page.finishDrag()
                                     }
                                     onContextRequested: function (id, sx, sy) {
@@ -838,12 +1422,74 @@ Item {
                                     onSweepEnd: { page.endSweep() }
                                 }
 
-                                Rectangle {
-                                    visible: page.dropIndex
-                                             === textSlot.modelRow
+                                // See the grid delegate: `swap` marks the card with four edge
+                                // strips (never
+                                // a fill), `insert` draws the bar.
+                                // 见网格委托：`swap` 用四条边标出卡片（绝不用填充），`insert` 画那条横条。
+                                Item {
+                                    anchors.fill: parent
+                                    visible: page.dropMode === "swap"
+                                             && page.dropIndex === textSlot.modelRow
                                              && page.dragStickerId >= 0
                                              && page.dragStickerId
                                                 !== textSlot.stickerId
+
+                                    Rectangle {
+                                        width: 2
+                                        height: parent.height
+                                        color: theme.uiColors.foreground
+                                        anchors.left: parent.left
+                                    }
+                                    Rectangle {
+                                        width: 2
+                                        height: parent.height
+                                        color: theme.uiColors.foreground
+                                        anchors.right: parent.right
+                                    }
+                                    Rectangle {
+                                        width: parent.width
+                                        height: 2
+                                        color: theme.uiColors.foreground
+                                        anchors.top: parent.top
+                                    }
+                                    Rectangle {
+                                        width: parent.width
+                                        height: 2
+                                        color: theme.uiColors.foreground
+                                        anchors.bottom: parent.bottom
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: page.dropMode === "insert"
+                                             && page.dropIndex
+                                                === textSlot.modelRow
+                                             && page.dragStickerId >= 0
+                                             && page.dragStickerId
+                                                !== textSlot.stickerId
+                                             && !page.dropVertical
+                                    width: 3
+                                    height: parent.height
+                                    radius: 1
+                                    color: theme.uiColors.foreground
+                                    anchors.left: page.dropAfter
+                                                  ? undefined : parent.left
+                                    anchors.leftMargin: page.dropAfter
+                                                       ? 0 : -page.cardGap / 2 - 1
+                                    anchors.right: page.dropAfter
+                                                    ? parent.right : undefined
+                                    anchors.rightMargin: page.dropAfter
+                                                          ? -page.cardGap / 2 - 1 : 0
+                                }
+
+                                Rectangle {
+                                    visible: page.dropMode === "insert"
+                                             && page.dropIndex
+                                                === textSlot.modelRow
+                                             && page.dragStickerId >= 0
+                                             && page.dragStickerId
+                                                !== textSlot.stickerId
+                                             && page.dropVertical
                                     width: parent.width
                                     height: 3
                                     radius: 1
@@ -886,6 +1532,7 @@ Item {
         // 原版的底部标签栏："全部"在最前（固定），然后是各分组，最后是打开新建菜单的
         // 固定"+"。标签样式：透明、悬停灰、激活强调色——原版的 `groupTab` QSS。
         Rectangle {
+            id: groupBarContainer
             Layout.fillWidth: true
             implicitHeight: 44
             color: theme.surface
@@ -911,6 +1558,22 @@ Item {
                 boundsBehavior: Flickable.StopAtBounds
                 clip: true
 
+                // The bar overflows horizontally once a library has a dozen groups,
+                // and a horizontal ListView ignores a vertical wheel. Without this a
+                // long bar could only be scrolled by dragging - which is also the
+                // gesture that reorders a tab.
+                // 分组一多，标签栏就会横向溢出，而横向 ListView 忽略竖向滚轮。没有这段，
+                // 长标签栏只能靠拖动滚动——而拖动同时又是一个标签的排序手势。
+                WheelHandler {
+                    acceptedModifiers: Qt.NoModifier
+                    onWheel: function (event) {
+                        var limit = Math.max(0, groupBar.contentWidth - groupBar.width)
+                        groupBar.contentX = Math.max(0, Math.min(
+                            limit, groupBar.contentX - event.angleDelta.y))
+                        event.accepted = true
+                    }
+                }
+
                 delegate: Button {
                     id: groupTab
                     required property int groupId
@@ -923,7 +1586,58 @@ Item {
 
                     height: 32
                     text: name
-                    onClicked: page.app.selectGroup(groupId)
+                    // Drag to reorder, click to select. The two gestures share one
+                    // mouse area because a click is just a drag that never reached
+                    // the threshold: a separate drag-only overlay would have had to
+                    // swallow presses and re-emit clicks.
+                    // 拖动排序，点击选中。两个手势共用一个鼠标区域，因为一次点击不过是没超过
+                    // 阈值的拖动：一个独立的"仅拖动"覆盖层将不得不吞掉按下事件、再补发点击。
+                    MouseArea {
+                        id: tabMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        property real pressX: 0
+                        property bool dragging: false
+                        property int dropIndex: -1
+
+                        onPressed: function (mouse) {
+                            tabMouse.pressX = tabMouse.mapToItem(
+                                        groupBar, mouse.x, mouse.y).x
+                            tabMouse.dragging = false
+                            tabMouse.dropIndex = -1
+                        }
+                        onPositionChanged: function (mouse) {
+                            if (!tabMouse.pressed)
+                                return
+                            var point = tabMouse.mapToItem(groupBar, mouse.x, mouse.y)
+                            if (!tabMouse.dragging
+                                    && Math.abs(point.x - tabMouse.pressX) > 8)
+                                tabMouse.dragging = true
+                            if (tabMouse.dragging)
+                                tabMouse.dropIndex = groupBar.indexAt(point.x, point.y)
+                        }
+                        onReleased: function (mouse) {
+                            if (tabMouse.dragging && tabMouse.dropIndex >= 0) {
+                                // The "All" tab is pinned at index 0, and the store
+                                // orders only the movable groups, so the dropped model
+                                // index shifts by one.
+                                // "全部"固定在索引 0，而存储层只排列可移动的分组，因此落点的
+                                // 模型索引要减一。
+                                page.app.reorderGroup(
+                                            groupTab.groupId,
+                                            Math.max(0, tabMouse.dropIndex - 1))
+                            } else if (tabMouse.containsMouse) {
+                                page.app.selectGroup(groupTab.groupId)
+                            }
+                            tabMouse.dragging = false
+                            tabMouse.dropIndex = -1
+                        }
+                        onCanceled: {
+                            tabMouse.dragging = false
+                            tabMouse.dropIndex = -1
+                        }
+                    }
                     // Group context menu: rename always, delete for every group
                     // the store lets delete (non-builtin) — the original split.
                     // 分组右键菜单：始终可重命名；删除仅限存储层允许的分组（非内置）
@@ -953,7 +1667,7 @@ Item {
                     // 因此分组标签上的悬停预览与周围的菜单和控件看起来是一套。
                     UiToolTip {
                         text: groupTab.name + "  (" + groupTab.count + ")"
-                        visible: groupTab.hovered && groupTab.count > 0
+                        visible: tabMouse.containsMouse && groupTab.count > 0
                     }
 
                     background: Rectangle {
@@ -980,7 +1694,7 @@ Item {
                         // 状态，而这正是让标签栏一眼可读、同时窗口其余部分保持安静的原因。
                         color: groupTab.isCurrent
                                ? theme.uiColors.selected
-                               : groupTab.hovered ? theme.uiColors.surface3 : "transparent"
+                               : tabMouse.containsMouse ? theme.uiColors.surface3 : "transparent"
                         Behavior on color {
                             ColorAnimation { duration: theme.uiMetrics.uiAnimationMs }
                         }
@@ -1036,6 +1750,127 @@ Item {
         }
     }
 
+    // RIGHT-CLICK ON BLANK SPACE opens the arrange menu - the whole blank surface, not only
+    // the thin gaps
+    // between cells.
+    //
+    // # Why a page-level MouseArea instead of the views' own handlers
+    //
+    // The first version attached a `TapHandler` to each view and decided with a strict "is a
+    // card here?"
+    // test. It worked, but only in the strips between cards and below the last row: anywhere a
+    // card's own
+    // MouseArea claimed - including the name strip under the picture - went to the card menu.
+    // The report was
+    // "make the blank range bigger: if the cursor is not on any card, right-click should open
+    // the arrange
+    // menu".
+    //
+    // So the page owns one handler covering everything, and it DEFERS to the cards: where a
+    // card is under
+    // the cursor the press is rejected and the card's own menu opens as before. Everywhere
+    // else - gaps, the
+    // name strip, the empty rows below the last card - the arrange menu opens.
+    // 在"空白处"右键打开整理菜单——整块空白表面，而不只是单元格之间那几条细缝。
+    //
+    // # 为什么用页面级 MouseArea，而不是视图自己的处理器
+    //
+    // 第一版给每个视图挂了 `TapHandler`，并用严格的"这里有没有卡片"判断。它有效，但只在卡片之间的窄条与
+    // 最后一行之下有效：任何被卡片自身 MouseArea 占据的地方——包括图片下方那行名称——右键都进了卡片菜单。
+    // 用户的原话是"空白区域判断范围要大一点：只要光标不在任何卡片上，右键就该弹出整理菜单"。
+    //
+    // 因此由页面拥有一个覆盖全部区域的处理器，并且它对卡片"让路"：光标下有卡片时拒绝这次按下，卡片自己的
+    // 菜单照旧打开；其余一切地方——间隙、名称条、最后一张卡片之下的空行——都打开整理菜单。
+    MouseArea {
+        id: blankArea
+        anchors.fill: parent
+        acceptedButtons: Qt.RightButton
+        onPressed: function (mouse) {
+            if (!page.app) {
+                mouse.accepted = false
+                return
+            }
+            var scene = page.Window.window ? page.Window.window.contentItem : null
+            if (!scene) {
+                mouse.accepted = false
+                return
+            }
+            // The group bar owns its own right-clicks.
+            // 分组栏拥有它自己的右键。
+            if (mouse.y >= page.height - groupBarContainer.height) {
+                mouse.accepted = false
+                return
+            }
+            var point = blankArea.mapToItem(scene, mouse.x, mouse.y)
+            if (!page.blankMenuAllowed(point.x, point.y)) {
+                mouse.accepted = false
+                return
+            }
+            blankMenu.openAt(point.x, point.y)
+            mouse.accepted = true
+        }
+    }
+
+    // THE DRAGGED STICKER, DRAWN IN THIS SCENE.
+    //
+    // # Why not a separate window any more
+    //
+    // The floating preview was a top-level `QWidget`. It reported four different failures in a row: a
+    // white card (an unpainted widget background), a preview stuck at a random position, a missing
+    // preview, and a card-sized light patch left on top of the library. All four are the same thing - a
+    // native window drawn by the compositor instead of by this scene - and none of them can happen to an
+    // item inside it: no translucency to fall back from, no window manager to hide it, nothing to leave
+    // behind when a gesture dies (the item is bound to `dragStickerId`, so it disappears with the drag).
+    //
+    // The price is that the ghost cannot leave the window, so dragging a sticker into a chat window is not
+    // possible from here. That feature was never implemented anyway, and the Ctrl+drag native file drop
+    // (`startFileDrag`) still covers "drag this out as a file".
+    //
+    // 被拖拽的贴纸，绘制在"本场景"内。
+    //
+    // # 为什么不再用独立窗口
+    //
+    // 悬浮预览曾是一个顶层 `QWidget`，连续报告了四种失败：白色卡片（控件背景没有被绘制）、预览卡在随机
+    // 位置、预览消失、以及在素材库之上留下卡片大小的浅色痕迹。四者是同一件事——一个由合成器而非本场景绘制的
+    // 原生窗口——而场景内的元素不可能发生其中任何一种：没有会回退成白色的透明性、没有会隐藏它的窗口管理器、
+    // 手势死掉时也没有任何东西留下（该元素绑定到 `dragStickerId`，随拖拽一起消失）。
+    //
+    // 代价是幽灵无法离开窗口，因此"把贴纸拖进聊天窗口"在这里做不到。该功能本来也未实现，而 Ctrl+拖动的
+    // 原生文件拖出（`startFileDrag`）仍然覆盖了以文件形式拖出去的需求。
+    Item {
+        id: dragGhost
+        objectName: "dragGhost"
+        visible: page.dragStickerId >= 0
+        z: 900
+        width: Math.max(24, page.dragCardWidth)
+        height: Math.max(24, page.dragCardHeight)
+        // Centred on the cursor, exactly like the card the user grabbed.
+        // 以光标为中心，与用户抓起的那张卡片一致。
+        x: page.dragScenePoint.x - width / 2
+        y: page.dragScenePoint.y - height / 2
+        // 88%: it has to read as "in flight" rather than as a second, solid card.
+        // 88%：它应读作"正在拖动"，而不是第二张实心卡片。
+        opacity: 0.88
+
+        Rectangle {
+            anchors.fill: parent
+            radius: theme.radius
+            color: theme.surfaceAlt
+            border.color: theme.accent
+            border.width: 2
+        }
+
+        Image {
+            anchors.fill: parent
+            anchors.margins: 4
+            source: page.dragPreviewUrl
+            fillMode: Image.PreserveAspectFit
+            cache: false
+            smooth: true
+            asynchronous: true
+        }
+    }
+
     // ---- menus and dialogs -------------------------------------------------
 
     UiMenu {
@@ -1064,10 +1899,91 @@ Item {
             onTriggered: groupDialog.openDelete(groupTabMenu.targetId)
         }
 
+
         // 自定义 background 会把菜单宽度折叠为 0（Qt 6.11 Basic 实测），因此用
         // 调色板着色默认背景。
         // A custom background collapses the menu width to 0 (measured on Qt
         // 6.11 Basic), so the default background is themed via the palette.
+    }
+
+    // The arrange menu, raised by a right-click on BLANK space in the grid - the original project's
+    // gesture, restored.
+    //
+    // # Why it moved back here
+    //
+    // These entries used to live on the GROUP TAB menu, moved there because "a full grid has
+    // no blank
+    // space". That reasoning described one library, not the gesture: the arrange/ sort actions
+    // are about
+    // the CARDS ON SCREEN, and the blank space under the last row is where a user's hand
+    // reaches for them.
+    // Putting them on a tab's menu also made them act on a group that is not the one being
+    // looked at,
+    // which is why that version had to disable them for every other tab.
+    //
+    // They now apply to the CURRENT group, and the group tab menu keeps the operations that
+    // really are
+    // about a group (rename, delete).
+    // 整理菜单，由网格"空白处"右键唤起——恢复原项目的手势。
+    //
+    // # 为什么搬回这里
+    //
+    // 这些条目过去住在"分组标签"的菜单里，理由是"铺满卡片的网格没有空白处"。那句话描述的只是一个素材库，
+    // 而不是这个手势：整理与排序针对的是"屏幕上的卡片"，而最后一行之下的空白处正是手会伸向它们的地方。
+    // 把它们放在标签菜单里还使它们作用于一个并非正在查看的分组，所以那一版不得不对其他每个标签禁用它们。
+    //
+    // 现在它们作用于"当前"分组，而分组标签菜单保留真正与分组有关的操作（重命名、删除）。
+    UiMenu {
+        // Item 型弹窗：在场景内绘制（无边框工具窗口上原生弹窗不显示）。
+        // Item-type popup: rendered inside the scene (a native popup does not show on a
+        // frameless window).
+        popupType: Popup.Item
+        id: blankMenu
+        objectName: "blankMenu"
+
+        function openAt(sceneX, sceneY) {
+            // Scene coordinates to the popup's parent (the page), for the same reason as
+            // `cardMenu.openFor`.
+            // 把场景坐标换算到弹出层的父元素（页面），理由同 `cardMenu.openFor`。
+            var scene = page.Window.window ? page.Window.window.contentItem : null
+            if (!scene) {
+                popup(sceneX, sceneY)
+                return
+            }
+            var local = page.mapFromItem(scene, sceneX, sceneY)
+            popup(local.x, local.y)
+        }
+
+        UiMenuItem {
+            text: page.app ? page.app.trE("rearrange",
+                                          page.app.languageEpoch) : ""
+            enabled: page.app && page.app.groups.currentId >= 0
+            onTriggered: page.app.rearrangeGroup(page.gridColumns())
+        }
+        UiMenuSeparator {}
+        UiMenuItem {
+            text: page.app ? page.app.trE("sort_by_name",
+                                          page.app.languageEpoch) : ""
+            enabled: page.app && page.app.groups.currentId >= 0
+            onTriggered: page.app.sortGroup("name", false)
+        }
+        UiMenuItem {
+            text: page.app ? page.app.trE("sort_by_time",
+                                          page.app.languageEpoch) : ""
+            enabled: page.app && page.app.groups.currentId >= 0
+            onTriggered: page.app.sortGroup("time", false)
+        }
+        UiMenuItem {
+            text: page.app ? page.app.trE("sort_by_freq",
+                                          page.app.languageEpoch) : ""
+            enabled: page.app && page.app.groups.currentId >= 0
+            onTriggered: page.app.sortGroup("freq", true)
+        }
+        // A custom `background` collapses a menu's width to 0 on Qt 6.11 Basic (measured), so
+        // the default
+        // background is themed through the palette like the other menus here.
+        // 自定义 `background` 会让菜单宽度在 Qt 6.11 Basic 上塌成 0（实测），因此与这里的其他菜单一样，
+        // 通过调色板着色默认背景。
     }
 
     // The card menu, the original's: edit-mode entry, send, rename/text-edit,
@@ -1111,9 +2027,16 @@ Item {
         // 在此测量目标列表打破了这一循环：Python 在菜单打开时提供列表，父项的 `enabled` 与子菜单
         // 的内容读同一个取值。
         property var moveTargets: []
+        // Whether the target is a text sticker: drives the "edit text" vs
+        // "rename" label. Cached at open time so the label needs no Python call.
+        // 目标是文字贴纸吗：决定"编辑文字"还是"重命名"标签。打开时缓存，使标签无需
+        // Python 调用。
+        property bool editingText: false
 
         function openFor(id, gx, gy) {
             targetId = id
+            var row = page.app.sticker(id)
+            editingText = !!(row && row.text_content)
             // The move targets are built HERE, at open time. Two reasons, both load-bearing:
             //
             //   * the list is what enables the submenu's parent item, and that item's state
@@ -1127,7 +2050,26 @@ Item {
             //     执行它的可靠位置。
             var targets = page.app.groupsForSticker(id)
             moveTargets = targets
-            popup(gx, gy)
+            // `(gx, gy)` arrive in WINDOW CONTENT coordinates - the cards map through the
+            // window, and the
+            // sweep hit test consumes the same frame. `popup(x, y)` positions against this
+            // menu's PARENT,
+            // which is the library page, and the page starts BELOW the toolbar (46 px), so
+            // passing content
+            // coordinates straight through dropped the menu by exactly the toolbar's height.
+            // That is the
+            // reported "the menu appears beside the card instead of beside the mouse".
+            // `(gx, gy)` 是"窗口内容"坐标——卡片经窗口映射，扫选命中测试消费的也是同一坐标系。而
+            // `popup(x, y)` 是相对本菜单"父元素"定位的，也就是表情库页，而该页从工具栏下方（46px）开始，
+            // 因此直接透传内容坐标会让菜单恰好下移一个工具栏的高度。这正是被报告的"菜单出现在卡片旁边而不是
+            // 鼠标旁边"。
+            var scene = page.Window.window ? page.Window.window.contentItem : null
+            if (scene) {
+                var local = page.mapFromItem(scene, gx, gy)
+                popup(local.x, local.y)
+            } else {
+                popup(gx, gy)
+            }
         }
 
         UiMenuItem {
@@ -1145,11 +2087,14 @@ Item {
             // A text sticker edits its content; an image sticker renames — the
             // same branch the original menu took.
             // 文字贴纸编辑内容；图片贴纸重命名——与原版菜单同一分支。
-            text: {
-                var row = page.app.sticker(cardMenu.targetId)
-                return page.app.tr((row && row.text_content)
-                                   ? "edit_text" : "rename")
-            }
+            //
+            // The label goes through `trE` with the language epoch like every other
+            // entry, or it kept the old language after a switch; and the branch is
+            // cached by `openFor` instead of calling Python again here.
+            // 标签与其余条目一样经带语言纪元的 `trE`，否则切换语言后它仍显示旧语言；分支由
+            // `openFor` 缓存，而不是在此再调一次 Python。
+            text: page.app ? page.app.trE(cardMenu.editingText ? "edit_text" : "rename",
+                                          page.app.languageEpoch) : ""
             onTriggered: editDialog.openFor(cardMenu.targetId)
         }
         // One item that opens the move dialog, instead of a cascade or a flat list.
@@ -1176,13 +2121,17 @@ Item {
         // 而对话框里的短列表比任何级联都更容易阅读和点击。
         UiMenuItem {
             text: page.app.trE("move_to_group", page.app.languageEpoch)
-            enabled: page.app.groupsForSticker(cardMenu.targetId).length > 0
+            // Read the list `openFor` already computed instead of calling Python a
+            // second time for the same answer (`moveTargets` was write-only before).
+            // 读取 `openFor` 已经算好的列表，而不是为同一个答案再调一次 Python
+            // （`moveTargets` 此前是只写属性）。
+            enabled: cardMenu.moveTargets.length > 0
             onTriggered: moveDialog.openFor(cardMenu.targetId)
         }
         UiMenuSeparator {}
         UiMenuItem {
             text: page.app.trE("delete", page.app.languageEpoch)
-            onTriggered: deleteDialog.openFor(cardMenu.targetId)
+            onTriggered: page.openDelete(cardMenu.targetId)
         }
 
         // 自定义 background 会把菜单宽度折叠为 0（Qt 6.11 Basic 实测），因此用
@@ -1191,10 +2140,27 @@ Item {
         // 6.11 Basic), so the default background is themed via the palette.
     }
 
-    // Delete confirmation with the copies count: deleting in the All view may
-    // remove every copy of one picture, which is what the prompt discloses.
-    // 带副本计数的删除确认：在"全部"视图删除可能移除同一张图的所有副本，提示正是为
-    // 此而披露。
+    // Delete confirmation, scoped to the view.
+    //
+    // In a concrete group the card is one row and a simple confirm is the whole
+    // decision. In the All view the card folds every copy of the picture, so when
+    // there is more than one copy the user is sent to `DeleteCopiesDialog` to pick
+    // which ones go - the original project's behaviour, and the only way to keep a
+    // picture in one group and delete it from another.
+    // 删除确认，范围限定在当前视图。
+    //
+    // 在具体分组里卡片就是一行，一次简单确认就是全部决定。在"全部"视图里卡片折叠了这张图的
+    // 每一份副本，因此当副本多于一份时，用户会被送到 `DeleteCopiesDialog` 去挑要删哪些——
+    // 这是原项目的行为，也是"在一个分组保留、从另一个分组删除"的唯一方式。
+    function openDelete(id) {
+        var copies = page.app ? page.app.copiesForSticker(id) : []
+        if (page.app && page.app.currentGroupId() < 0 && copies.length > 1) {
+            copiesDialog.openFor(id)
+            return
+        }
+        deleteDialog.openFor(id)
+    }
+
     Dialog {
         // Item 型弹窗：在场景内绘制。无边框工具窗口上 Window 型原生弹窗不显示。
         // Item-type popup: rendered inside the scene, because a Window-type
@@ -1208,19 +2174,24 @@ Item {
         width: Math.min(380, page.width - 40)
 
         property int targetId: -1
-        readonly property int copies: page.app.copiesOf(deleteDialog.targetId)
+        property string stickerName: ""
 
         function openFor(id) {
             deleteDialog.targetId = id
+            var row = page.app ? page.app.sticker(id) : null
+            deleteDialog.stickerName = row
+                                        ? String(row.original_name
+                                                 || row.text_content || "")
+                                        : ""
             open()
         }
 
         contentItem: Label {
-            text: deleteDialog.copies > 1
-                  ? page.app.trArgsE("delete_copies_prompt",
-                                     JSON.stringify({count: deleteDialog.copies}),
+            text: page.app
+                  ? page.app.trArgsE("confirm_delete_msg",
+                                     JSON.stringify({name: deleteDialog.stickerName}),
                                      page.app.languageEpoch)
-                  : page.app.trE("confirm_delete_msg", page.app.languageEpoch)
+                  : ""
             wrapMode: Text.WordWrap
             color: theme.text
             font.pixelSize: theme.fontSizeBody
@@ -1233,6 +2204,12 @@ Item {
         }
 
         onAccepted: page.app.deleteSticker(deleteDialog.targetId)
+    }
+
+    // Which copies of one picture to delete (All view, more than one copy).
+    DeleteCopiesDialog {
+        id: copiesDialog
+        app: page.app
     }
 
     // The move-to-group picker. A dialog rather than a menu cascade — see MoveDialog.qml for
@@ -1270,15 +2247,20 @@ Item {
             editingText = row.isText === true || (row.text_content || "") !== ""
             targetName = row.original_name || ""
             nameField.text = editingText ? (row.text_content || "") : targetName
+            textField.text = editingText ? (row.text_content || "") : ""
             title = page.app.tr(editingText ? "edit_text_dialog" : "rename")
             open()
-            nameField.forceActiveFocus()
-            nameField.selectAll()
+            if (editingText) {
+                textField.forceActiveFocus()
+            } else {
+                nameField.forceActiveFocus()
+                nameField.selectAll()
+            }
         }
 
         onAccepted: {
             if (editingText) {
-                page.app.setStickerText(targetId, nameField.text)
+                page.app.setStickerText(targetId, textField.text)
             } else {
                 page.app.renameSticker(targetId, nameField.text)
             }
@@ -1299,15 +2281,61 @@ Item {
             UiTextField {
                 id: nameField
                 Layout.fillWidth: true
+                visible: !editDialog.editingText
                 selectByMouse: true
                 // NO `background` override: it drew a `theme.surfaceAlt` rectangle with a
-                // `theme.accent` focus border, which replaced `UiTextField`'s shell and put the legacy
-                // BLUE back on a field the design system had already restyled. Same defect as the one
+                // `theme.accent` focus border, which replaced `UiTextField`'s shell and put
+                // the legacy
+                // BLUE back on a field the design system had already restyled. Same defect as
+                // the one
                 // in `GroupDialog`, which is why it looked fixed there and not here.
                 // 不覆写 `background`：它自绘 `theme.surfaceAlt` 矩形并用 `theme.accent` 作聚焦边框，
                 // 替换了 `UiTextField` 的外壳，并把旧"蓝色"重新加到一个设计系统已经重做过样式的字段上。
                 // 与 `GroupDialog` 里的缺陷相同——所以那边看起来修好了，这里却没有。
                 onAccepted: editDialog.accept()
+            }
+
+            // Text stickers get a MULTI-LINE editor.
+            //
+            // This dialog used to reuse the single-line rename field for both jobs, so
+            // a sticker whose content was several lines could only be edited into one
+            // line: the newline had nowhere to be typed. A text sticker is a phrase,
+            // and a phrase has lines.
+            // 文字贴纸得到一个"多行"编辑器。
+            //
+            // 本对话框过去两个用途共用单行重命名字段，于是内容为多行的贴纸只能被编辑成一行：
+            // 换行符没有地方可以输入。文字贴纸是一句话，而一句话会有多行。
+            TextArea {
+                id: textField
+                Layout.fillWidth: true
+                Layout.preferredHeight: 168
+                visible: editDialog.editingText
+                clip: true
+                wrapMode: TextArea.Wrap
+                selectByMouse: true
+                color: theme.text
+                font.pixelSize: theme.fontSizeBody
+                // Ctrl+Enter confirms, Escape cancels - the original's dialog
+                // documented exactly these two keys on its hint line.
+                // Ctrl+Enter 确认、Escape 取消——原项目对话框的提示行写的正是这两个键。
+                Keys.onPressed: function (event) {
+                    if (event.key === Qt.Key_Escape) {
+                        editDialog.reject()
+                        event.accepted = true
+                    } else if ((event.key === Qt.Key_Return
+                                || event.key === Qt.Key_Enter)
+                               && (event.modifiers & Qt.ControlModifier)) {
+                        editDialog.accept()
+                        event.accepted = true
+                    }
+                }
+                background: Rectangle {
+                    color: theme.surfaceAlt
+                    radius: theme.radius
+                    border.color: textField.activeFocus ? theme.borderHover
+                                                        : theme.border
+                    border.width: 1
+                }
             }
         }
 

@@ -26,6 +26,7 @@ Python 对象的属性对 QML 引擎不可见。本模块就是这个边界，�
 属性转发给存储使移植来的控件代码继续工作。QML 两者都不需要：它绑定属性、调用槽，因此本
 桥暴露的是"意图"（"选中该分组"、"复制这张贴纸"），而不是代理一张对象图。
 """
+import json
 import logging
 
 from PySide6.QtCore import Property, QObject, Qt, Signal, Slot
@@ -33,7 +34,9 @@ from PySide6.QtGui import QGuiApplication
 
 from gifmanager import APP_NAME, __version__
 from gifmanager.core import settings as schema
+from gifmanager.core.store import schema as store_schema
 from gifmanager.frontend.qml.animator import StickerAnimator
+from gifmanager.frontend.qml.conversion import ConversionService
 from gifmanager.frontend.qml.importer import ImportService
 from gifmanager.frontend.qml.models import GroupListModel, StickerListModel
 from gifmanager.frontend.qml.services import HotkeyService, TrayService
@@ -57,6 +60,13 @@ REPOSITORY_URL = "https://github.com/LwoSnow/GIFManager"
 # this fraction, exactly like the original project's grid.
 # 卡片缩放边界，与 schema 的钳制一致。Alt+滚轮按该步进调整，与原项目的网格相同。
 CARD_SCALE_STEP = 0.02
+
+# How long after the last Alt+wheel notch the new card scale is written to disk.
+# Long enough to collapse one gesture into a single settings write, short enough
+# that quitting right after a zoom still persists it (detach flushes it anyway).
+# 最后一格 Alt+滚轮之后多久把新的卡片缩放写入磁盘。长到足以把一次手势合并为一次设置写入，
+# 又短到缩放后立刻退出也能保存（detach 无论如何都会冲刷一次）。
+CARD_SCALE_PERSIST_MS = 300
 
 # QSettings identity for front-end session state (window geometry). The original
 # project used the same organization/application pair, so a geometry saved by it
@@ -123,6 +133,20 @@ class _HotkeyCaptureFilter(QObject):
     def eventFilter(self, obj, event):
         from PySide6.QtCore import QEvent
 
+        # A CLICK ends the capture, because a capture that outlives its field keeps
+        # swallowing every keystroke: the user clicks into the search box, types, and
+        # the first character is silently committed as the new global hotkey. The
+        # arming click itself cannot reach here (capture starts on its release), so
+        # this only ever fires for a click somewhere else.
+        # 一次"点击"结束捕获，因为比字段活得更久的捕获会持续吞掉每一次击键：用户点进搜索框、
+        # 开始打字，第一个字符就被静默提交为新的全局热键。武装捕获的那次点击走不到这里
+        # （捕获在其释放时才启动），因此这里只对别处的点击生效。
+        if event.type() in (QEvent.Type.MouseButtonPress,
+                            QEvent.Type.MouseButtonDblClick):
+            bridge = self._bridge
+            if getattr(bridge, "_hotkey_field", ""):
+                bridge.endHotkeyCapture()
+            return False
         if event.type() not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
             return False
         bridge = self._bridge
@@ -158,6 +182,18 @@ class BackendBridge(QObject):
     # Emitted after any change that affects the visible sticker list /
     # 任何影响可见贴纸列表的变更之后发出
     libraryChanged = Signal()
+    # Emitted at the START of a library change, before the models are replaced.
+    #
+    # `libraryChanged` arrives AFTER the reload, and a `GridView` resets `contentY` when its
+    # model is
+    # replaced - so a handler on it reads the already-reset position and cannot restore
+    # anything. The
+    # front-end needs the offset from BEFORE the swap, which is what this signal is for.
+    # 在素材库发生变化"开始时"发出，即模型被替换之前。
+    #
+    # `libraryChanged` 在重载"之后"到达，而模型被替换时 `GridView` 会重置 `contentY`——因此挂在它上面的
+    # 处理器读到的是已被重置的位置，恢复不了任何东西。前端需要的是"替换之前"的偏移，本信号正是为此存在。
+    libraryAboutToChange = Signal()
     # Emitted after a settings change, with the changed field names /
     # 设置变更后发出，带发生变化的字段名
     settingsChanged = Signal("QVariantList")
@@ -183,6 +219,32 @@ class BackendBridge(QObject):
     # 转发贴纸模型的计数变更，使由已加载行导出的属性（瀑布流列数）拥有会在切换分组时
     # 触发的 notify 信号——`libraryChanged` 在那里不触发。
     stickerCountChanged = Signal()
+    # "Open the update dialog", requested by the tray menu or the About page. A signal
+    # rather than a direct call because the dialog belongs to QML: the bridge decides
+    # that an update UI is wanted, the root object decides how to present it.
+    # "打开更新对话框"，由托盘菜单或关于页请求。用信号而不是直接调用，因为对话框属于 QML：
+    # 桥决定"需要更新界面"，根对象决定如何呈现它。
+    updateRequested = Signal()
+    # A global Alt+wheel notch, forwarded from the platform's low-level hook. It is a
+    # signal because the hook fires on its own thread and Qt must queue it back to the
+    # GUI thread before any QML property is touched.
+    # 一次全局 Alt+滚轮，来自平台的低级钩子。用信号是因为钩子在自身线程上触发，Qt 必须
+    # 把它排队回 GUI 线程之后才能触碰任何 QML 属性。
+    globalWheel = Signal(int, bool)
+    # Background GPU probe result: {"installed": [...], "process": [...]}. The probe
+    # shells out to PowerShell for the per-process counters, so it runs on a worker
+    # thread and comes back through this signal (Qt queues it onto the GUI thread).
+    # 后台显卡探测结果：{"installed": [...], "process": [...]}。探测为取进程计数器会调用
+    # PowerShell，因此在工作线程上运行并经此信号返回（Qt 会把它排队到 GUI 线程）。
+    gpuProbeFinished = Signal(dict)
+    # Emitted when the paste was deliberately skipped, e.g. because the focused
+    # control is a password field. The worker thread emits it; Qt queues the delivery.
+    # 粘贴被刻意跳过时发出，例如焦点控件是密码框。由工作线程发出，Qt 会排队投递。
+    pasteSkipped = Signal(str)
+    # The search keyword changed. Separate from `libraryChanged`, because a filter
+    # that leaves the same rows still has to re-render the highlight.
+    # 搜索关键词变化。与 `libraryChanged` 分开，因为过滤后剩下的行相同也仍需重绘高亮。
+    keywordChanged = Signal()
 
     def __init__(self, adapter, theme, parent=None):
         super().__init__(parent)
@@ -201,6 +263,13 @@ class BackendBridge(QObject):
         # The Alt+wheel window filter, installed once with the root window.
         # 随根窗口安装一次的 Alt+滚轮过滤器。
         self._alt_wheel_filter = None
+        # The Ctrl+V filter: see `_install_text_paste_filter`.
+        # Ctrl+V 过滤器：见 `_install_text_paste_filter`。
+        self._paste_filter = None
+        self._focus_clear_filter = None
+        # The platform's global Alt+wheel hook, when the platform has one.
+        # 平台的全局 Alt+滚轮钩子（平台提供时）。
+        self._scroll_watcher = None
         # Hotkey capture state: the armed field name and the installed event filter.
         # 热键捕获状态：处于待捕获的字段名与已安装的事件过滤器。
         self._hotkey_field = ""
@@ -214,6 +283,18 @@ class BackendBridge(QObject):
         # 页面报告的视口宽度（供文字瀑布流摊列）与由其构建的每列代理缓存。
         self._viewport_width = 0
         self._column_proxies = {}
+        # Throttles the sticker-list refresh during an import; created lazily by
+        # `_schedule_import_refresh`.
+        # 导入期间对贴纸列表刷新做节流；由 `_schedule_import_refresh` 惰性创建。
+        self._import_refresh_timer = None
+        # Persists the Alt+wheel card scale once the gesture settles; created
+        # lazily by `adjustCardScale`.
+        # Alt+滚轮卡片缩放在手势稳定后持久化一次；由 `adjustCardScale` 惰性创建。
+        self._scale_persist_timer = None
+        # Worker pool that performs the ~120 ms platform paste off the GUI thread;
+        # created lazily by `_paste_pool`.
+        # 在 GUI 线程之外执行约 120 毫秒平台粘贴的工作线程池；由 `_paste_pool` 惰性创建。
+        self._send_pool = None
 
         self._groups = GroupListModel(adapter.backend, self)
         self._stickers = StickerListModel(adapter.backend, self)
@@ -230,6 +311,25 @@ class BackendBridge(QObject):
         # 结束。
         self._importer.chunkImported.connect(self._on_import_chunk)
 
+        # Library-wide GIF conversion. It drives the store's small conversion methods
+        # one batch per event-loop turn; see `conversion.py` for why it must not call
+        # the all-at-once store method from this thread.
+        # 全库 GIF 转换。它每轮事件循环驱动存储层的小批量转换方法；为什么不能在本线程
+        # 调用"一次做完"的存储方法，见 `conversion.py`。
+        self._converter = ConversionService(adapter.backend, self)
+        self._converter.finished.connect(self._on_convert_finished)
+
+        # The GPU probe is the one settings action that talks to Windows for SECONDS
+        # (PowerShell reading per-process GPU counters). It therefore runs on a worker
+        # thread; the result comes back through a queued signal, never by touching the
+        # settings model from that thread.
+        # GPU 探测是唯一会与 Windows 对话"数秒"的设置动作（PowerShell 读取按进程的 GPU
+        # 计数器）。因此它在工作线程上运行；结果经排队信号返回，绝不从那个线程触碰设置模型。
+        self._gpu_probe_running = False
+        self._gpu_probe_done = False
+        self.gpuProbeFinished.connect(self._apply_gpu_probe)
+        self.pasteSkipped.connect(self._on_paste_skipped)
+
         # The tray and the global hotkey are created WITHOUT a window: the tray needs
         # one only for its icon, and `attach_window` supplies it once the QML root
         # object exists. Both report `available`, so a session without a tray or a
@@ -243,6 +343,7 @@ class BackendBridge(QObject):
         self._tray.settingsRequested.connect(self.openSettingsRequested)
         self._tray.quitRequested.connect(self.quit)
         self._tray.copyRequested.connect(self.copySelectionRequested)
+        self._tray.updateRequested.connect(self.checkForUpdates)
         self.hotkey = HotkeyService(adapter.backend, parent=self)
         self.hotkey.pressed.connect(self.toggleWindowRequested)
 
@@ -274,7 +375,12 @@ class BackendBridge(QObject):
         except Exception:
             log.exception("bridge: cannot resolve the platform key")
         self.updater = UpdateService(adapter.backend, platform_key, parent=self)
+        self.updater.updateFound.connect(self._on_update_available)
         self.updater.start()
+        # A notch of the global Alt+wheel, delivered on the GUI thread by the queued
+        # signal connection.
+        # 一次全局 Alt+滚轮，经队列信号连接在 GUI 线程上投递。
+        self.globalWheel.connect(self._apply_global_wheel)
 
         # The settings model applies edits itself, so a change it made must not be
         # announced a second time through the backend subscription.
@@ -306,6 +412,39 @@ class BackendBridge(QObject):
         importer = getattr(self, "importer", None)
         if importer is not None:
             importer.shutdown()
+        # Flush a pending card-scale write and stop the throttled refresh, or the
+        # last zoom gesture would be lost and a queued import refresh would fire
+        # against a closing store.
+        # 冲刷待写入的卡片缩放并停掉节流刷新，否则最后一次缩放手势会丢失，而排队的导入刷新
+        # 会对着正在关闭的存储触发。
+        if self._scale_persist_timer is not None:
+            self._scale_persist_timer.stop()
+            self._persist_card_scale()
+        if self._import_refresh_timer is not None:
+            self._import_refresh_timer.stop()
+        # Wait for a paste that is mid-flight: it holds no Qt object, but the
+        # process must not tear the platform backend down under it.
+        # 等待仍在进行中的粘贴：它不持有 Qt 对象，但进程不得在它下面拆掉平台后端。
+        if self._send_pool is not None:
+            try:
+                self._send_pool.waitForDone(2000)
+            except RuntimeError:
+                pass
+        # The focus tracker polls the foreground window and the updater has a
+        # delayed first check; neither belongs to a detached bridge.
+        # 焦点跟踪器会轮询前台窗口，更新器持有延迟的首检；两者都不属于已分离的桥。
+        focus_tracker = getattr(self, "_focus_tracker", None)
+        if focus_tracker is not None:
+            try:
+                focus_tracker.stop()
+            except Exception:
+                log.exception("bridge: focus tracker shutdown failed")
+        updater = getattr(self, "updater", None)
+        if updater is not None:
+            try:
+                updater.shutdown()
+            except Exception:
+                log.exception("bridge: updater shutdown failed")
         for name in ("hotkey", "tray"):
             service = getattr(self, name, None)
             if service is not None:
@@ -313,6 +452,13 @@ class BackendBridge(QObject):
                     service.shutdown()
                 except Exception:
                     log.exception("bridge: %s shutdown failed", name)
+        watcher = getattr(self, "_scroll_watcher", None)
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:
+                log.exception("bridge: the global wheel hook did not stop")
+            self._scroll_watcher = None
         animator = getattr(self, "_animator", None)
         if animator is not None:
             animator.shutdown()
@@ -341,10 +487,100 @@ class BackendBridge(QObject):
             # 既然可能已有可用图标就重建。第一次尝试报告不可用，正是因为没有窗口可以取图标。
             tray._setup()
         tray.setTitle(self.tr("app_name") if hasattr(self, "tr") else "GIFManager")
+        self._report_startup_hotkey()
+        self._report_legacy_library()
         self._window = window
         self._install_alt_wheel_filter(window)
+        self._install_text_paste_filter(window)
+        self._install_focus_clear_filter(window)
+
+        self._start_global_wheel()
         self._start_focus_tracker()
         self.trayChanged.emit()
+
+    def _report_startup_hotkey(self):
+        # Say it out loud when the startup registration was refused.
+        #
+        # A failure here used to be a log line only, so a user whose F10 was taken by
+        # another program saw an application that simply did not respond to its
+        # shortcut, with no hint that the shortcut was never registered. The status
+        # bar cannot be used for it: the shell writes "ready" there right after this
+        # call and clears it 1.5 s later, so the tray is the surface that survives.
+        # 启动注册被拒绝时"说出来"。
+        #
+        # 这里失败过去只写一行日志，于是 F10 被其它程序占用的用户看到的只是一个对快捷键
+        # 毫无反应的程序，且没有任何提示说明快捷键从未注册成功。状态栏不能用：外壳在这次
+        # 调用之后立刻写入"就绪"、并在 1.5 秒后清空它，因此能存活下来的是托盘。
+        hotkey = getattr(self, "hotkey", None)
+        if hotkey is None or not hotkey.available or hotkey.registered:
+            return
+        if not hotkey.sequence:
+            return
+        message = self._t("hotkey_register_failed", sequence=hotkey.sequence,
+                          reason=hotkey.reason)
+        log.warning("bridge: %s", message)
+        tray = getattr(self, "_tray", None)
+        if tray is not None and tray.available:
+            try:
+                tray.showMessage(message, 6000)
+                return
+            except Exception:
+                log.exception("bridge: the startup hotkey balloon failed")
+        self._emit_status(message, STATUS_LONG_MS)
+
+    def _report_legacy_library(self):
+        # Tell the user, once, that a 1.0.6 library was brought over.
+        #
+        # The adoption happens before the window exists, so without this the only
+        # evidence is a log line: a user whose library suddenly appears (or one whose
+        # library did NOT appear) has no way to know why. The tray survives a hidden
+        # window, which is where a first-run notice might otherwise be missed.
+        # 一次性告知用户：1.0.6 的素材库已被带过来。
+        #
+        # 接收发生在窗口存在之前，因此没有这条提示时唯一证据是日志：素材库突然出现的用户
+        # （或"没有"出现的用户）都无从知道原因。托盘在窗口隐藏时仍可见，而首次运行的提示
+        # 否则可能被错过。
+        if getattr(self._adapter.backend, "legacy_library_cancelled", False):
+            # The user cancelled the first-run migration; say it will be retried,
+            # so the empty library is not mistaken for a successful upgrade.
+            # 用户取消了首次迁移；说明它会被重试，免得空素材库被误认为升级成功。
+            self._emit_status(self._t("adoption_cancelled_notice"),
+                              STATUS_LONG_MS)
+            return
+        source = str(getattr(self._adapter.backend, "legacy_library_source", "") or "")
+        if not source:
+            return
+        message = self._t("legacy_library_imported", path=source)
+        log.info("bridge: %s", message)
+        tray = getattr(self, "_tray", None)
+        if tray is not None and tray.available:
+            try:
+                tray.showMessage(message, 8000)
+                return
+            except Exception:
+                log.exception("bridge: the legacy-library balloon failed")
+        self._emit_status(message, STATUS_LONG_MS)
+
+    @Slot(result=int)
+    def clearLogs(self):
+        # Delete the log files, as 1.0.6's settings offered.
+        #
+        # The function has existed in `logging_setup` all along; the QML front-end
+        # simply never called it, so the only way to clear logs was the retired
+        # Widgets shell.
+        # 删除日志文件，正如 1.0.6 设置页提供的那样。
+        #
+        # `logging_setup` 里一直有该函数；QML 前端从未调用它，因此清除日志的唯一途径是
+        # 已退役的 Widgets 外壳。
+        from gifmanager.core import logging_setup
+
+        try:
+            removed = int(logging_setup.clear_logs())
+        except Exception:
+            log.exception("logs: clearing failed")
+            removed = 0
+        self._emit_status(self._t("logs_cleared", count=removed), STATUS_NORMAL_MS)
+        return removed
 
     def _install_alt_wheel_filter(self, window):
         # Alt + wheel scales the cards, like the original grid's wheelEvent. It is
@@ -410,6 +646,346 @@ class BackendBridge(QObject):
         application = QCoreApplication.instance()
         if application is not None:
             application.installEventFilter(self._alt_wheel_filter)
+
+    def _install_focus_clear_filter(self, window):
+        # Clicking anywhere outside a focused text field ENDS that field's focus.
+        #
+        # # Why this is an application filter and not QML
+        #
+        # The rule is about every text field in the window - the search box, the group and
+        # sticker dialogs,
+        # the text-sticker editor - and it must fire before the clicked item handles the press,
+        # because a
+        # control that accepts the press would otherwise keep the old field focused. An
+        # application-level
+        # filter sees the press first and can answer "was this outside the focused field?"
+        # without either
+        # consuming the event or making every field know about every other.
+        #
+        # It returns False in EVERY case: the click must still reach whatever was clicked. Only
+        # the focus is
+        # taken away.
+        # 点击聚焦文本框之外的任何地方，都会"结束"该文本框的焦点。
+        #
+        # # 为什么这是应用级过滤器而不是 QML
+        #
+        # 这条规则针对窗口中"每一个"文本框——搜索框、分组与贴纸对话框、文字贴纸编辑器——而且它必须在被点击
+        # 的元素处理按下之前触发，否则一个接受按下的控件会让旧字段继续保持焦点。应用级过滤器先看到按下，
+        # 并能回答"这次是否点在聚焦字段之外"，既不必消费事件，也不必让每个字段都知道其他字段。
+        #
+        # 它在"所有"情况下都返回 False：点击仍须到达被点击的东西，被拿走的只有焦点。
+        if self._focus_clear_filter is not None:
+            return
+        from PySide6.QtCore import QCoreApplication, QEvent, QObject
+
+        bridge = self
+
+        class _Filter(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() != QEvent.Type.MouseButtonPress:
+                    return False
+                # Only a window has an active focus item; anything else is not our business.
+                # 只有窗口有活动焦点元素；其他对象与我们无关。
+                if not hasattr(obj, "activeFocusItem"):
+                    return False
+                try:
+                    focused = obj.activeFocusItem()
+                except RuntimeError:
+                    return False
+                if focused is None or not _edits_text(focused):
+                    return False
+                try:
+                    position = event.position()
+                except Exception:
+                    return False
+                # A press on ANY editor keeps the focus where the new editor will take it.
+                # 按在"任何"编辑器上时保留焦点，交给那个新编辑器接管。
+                landed = _item_at(obj.contentItem(), position)
+                if landed is not None and _edits_text(landed):
+                    return False
+                bounds = _field_bounds(focused)
+                if bounds is not None and bounds.isVisible():
+                    if bounds.contains(bounds.mapFromScene(position)):
+                        return False
+                # Clear the FOCUSED ITEM, not the root.
+                #
+                # `contentItem().forceActiveFocus()` was the first attempt and does not work:
+                # the field is
+                # inside its own focus scope and keeps active focus, so `activeFocusItem()`
+                # still reported
+                # the text field afterwards (measured). Setting `focus` false on the focused
+                # item is what
+                # actually returns active focus to the root item; if the editor sits inside a
+                # control that
+                # keeps focus itself, the parent chain is cleared as well.
+                # 清空"被聚焦的元素"，而不是根元素。
+                #
+                # 第一次尝试的 `contentItem().forceActiveFocus()` 不生效：字段处在自己的焦点作用域里并保留
+                # 活动焦点，于是事后 `activeFocusItem()` 仍报告那个文本框（已实测）。真正把活动焦点交还根元素
+                # 的做法是给被聚焦元素设置 `focus` 为 false；若编辑器位于一个自己保留焦点的控件内部，则沿父链
+                # 一并清除。
+                try:
+                    focused.setProperty("focus", False)
+                except Exception:
+                    return False
+                remaining = obj.activeFocusItem()
+                node = remaining.parentItem() if remaining is not None else None
+                while node is not None:
+                    try:
+                        if node.property("focus") is not None:
+                            node.setProperty("focus", False)
+                            break
+                    except Exception:
+                        break
+                    node = node.parentItem()
+                return False
+
+        def _edits_text(item):
+            # True for something that edits text rather than merely having a `text` property.
+            #
+            # `text` alone is not enough: a Label and a Button have one too, and clearing focus
+            # because the
+            # focus landed on a label would be backwards.
+            # 对"编辑文字"的东西为真，而不是仅仅拥有 `text` 属性。
+            #
+            # 单看 `text` 不够：Label 与 Button 也有，而因为焦点落在标签上就去清空焦点是反的。
+            try:
+                name = item.metaObject().className()
+            except RuntimeError:
+                return False
+            return any(token in name for token in (
+                "TextInput", "TextEdit", "TextField", "TextArea", "SpinBox"))
+
+        def _item_at(root, position):
+            # The deepest VISIBLE item under a scene position, or None.
+            #
+            # `childAt` only looks at immediate children, and the item that matters (the editor
+            # inside a
+            # field) is a grandchild, so the walk is explicit.
+            # 场景坐标下最深的"可见"元素；没有则为 None。
+            #
+            # `childAt` 只看直接子项，而真正要紧的元素（字段内部的编辑器）是孙项，因此这里显式递归。
+            try:
+                children = root.childItems()
+            except RuntimeError:
+                return None
+            for child in reversed(children):
+                if not child.isVisible():
+                    continue
+                try:
+                    local = child.mapFromScene(position)
+                except RuntimeError:
+                    continue
+                if child.contains(local):
+                    deeper = _item_at(child, position)
+                    return deeper if deeper is not None else child
+            return None
+
+        def _field_bounds(item):
+            # The enclosing text-field CONTROL, so the padding around the editor counts as "inside".
+            # 外层文本框"控件"，使编辑器四周的内边距也算"在内部"。
+            node = item
+            while node is not None:
+                try:
+                    name = node.metaObject().className()
+                except RuntimeError:
+                    return None
+                if any(token in name for token in ("TextField", "TextArea", "SpinBox")):
+                    return node
+                node = node.parentItem()
+            return item
+
+        self._focus_clear_filter = _Filter(window)
+        application = QCoreApplication.instance()
+        if application is not None:
+            application.installEventFilter(self._focus_clear_filter)
+
+    def _install_text_paste_filter(self, window):
+        # Ctrl+V inside a text group turns every clipboard line into one text
+        # sticker - the original project's fastest way to fill a kaomoji group.
+        # Ctrl+C on the same filter copies the selected sticker.
+        #
+        # # Why an application filter rather than a QML `Shortcut`
+        #
+        # A window-scope `Shortcut` fires even while a text field has focus, so
+        # pasting a phrase into the search box would ALSO create stickers behind the
+        # dialog - and copying text out of a field would copy a sticker instead. The
+        # filter runs before the scene gets the key, can see which item holds focus,
+        # and steps aside when that item edits text.
+        # 在文字分组里按 Ctrl+V，把剪贴板的每一行变成一条文字贴纸——原项目填充颜文字分组的
+        # 最快方式。Ctrl+C 也走同一个过滤器，用于复制选中的贴纸。
+        #
+        # # 为什么用应用级过滤器而不是 QML 的 `Shortcut`
+        #
+        # 窗口级 `Shortcut` 在文本框持有焦点时也会触发，于是往搜索框里粘贴一句话会"同时"在
+        # 对话框背后创建贴纸——而从字段里复制文字会变成复制贴纸。过滤器在场景拿到按键之前
+        # 运行，能看到哪个元素持有焦点，并在该元素编辑文本时让路。
+        if self._paste_filter is not None:
+            return
+        from PySide6.QtCore import QCoreApplication, QEvent, QObject
+        from PySide6.QtGui import QKeySequence
+
+        bridge = self
+
+        class _Filter(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() != QEvent.Type.KeyPress:
+                    return False
+                try:
+                    pasting = event.matches(QKeySequence.StandardKey.Paste)
+                    copying = event.matches(QKeySequence.StandardKey.Copy)
+                except Exception:
+                    return False
+                if not pasting and not copying:
+                    return False
+                if bridge._window is None:
+                    return False
+                if bridge._active_text_editor():
+                    return False
+                if pasting:
+                    return bridge.pasteTextStickers()
+                bridge.copySelectionRequested()
+                return True
+
+        self._paste_filter = _Filter(window)
+        application = QCoreApplication.instance()
+        if application is not None:
+            application.installEventFilter(self._paste_filter)
+
+    def _active_text_editor(self):
+        # True when the focused item is something that edits text, in which case
+        # Ctrl+V belongs to it and not to the sticker library.
+        # 当持有焦点的元素是一个文本编辑器时为 True；此时 Ctrl+V 属于它，而不属于贴纸库。
+        window = self._window
+        if window is None:
+            return False
+        try:
+            item = window.activeFocusItem()
+        except RuntimeError:
+            return False
+        if item is None:
+            return False
+        try:
+            return item.property("text") is not None
+        except Exception:
+            return False
+
+    def _start_global_wheel(self):
+        # Alt+wheel over ANOTHER application's window, which is where a tray tool is
+        # most often used: the original project listened through a low-level mouse hook
+        # and the QML rewrite had reduced it to "only while the pointer is over our
+        # window". The platform's scroll service is that hook.
+        # 在"别的"窗口上按 Alt+滚轮——那正是托盘工具最常被使用的地方：原项目通过低级
+        # 鼠标钩子监听，而 QML 重写把它缩减成了"仅当指针在本窗口上"。平台的 scroll 服务
+        # 就是这个钩子。
+        if self._scroll_watcher is not None:
+            return
+        try:
+            from gifmanager import platform as platform_layer
+
+            watcher = platform_layer.scroll()
+        except Exception:
+            log.exception("wheel: cannot resolve the global scroll service")
+            return
+        start = getattr(watcher, "start", None)
+        if not callable(start) or not getattr(watcher, "available", False):
+            return
+        try:
+            started = bool(start(self._on_global_wheel))
+        except Exception:
+            log.exception("wheel: the global hook could not be installed")
+            return
+        if started:
+            self._scroll_watcher = watcher
+            log.info("wheel: global Alt+wheel active")
+
+    def _on_global_wheel(self, delta, horizontal):
+        # Runs on the hook's own thread: forward, never touch QML from here.
+        # 在钩子自身的线程上运行：只转发，绝不可在此触碰 QML。
+        try:
+            self.globalWheel.emit(int(delta), bool(horizontal))
+        except RuntimeError:
+            # The bridge was destroyed while the hook was still installed.
+            # 钩子仍在安装时桥已被销毁。
+            pass
+
+    def _apply_global_wheel(self, delta, horizontal):
+        # GUI thread. Horizontal wheel events carry no useful scale step.
+        #
+        # The window's own Alt+wheel is handled by `_install_alt_wheel_filter`, and the
+        # low-level hook ALSO sees that event - so an event whose active window is ours
+        # is skipped here to avoid a double step.
+        # GUI 线程。横向滚轮没有可用的缩放步进。
+        #
+        # 本窗口自己的 Alt+滚轮由 `_install_alt_wheel_filter` 处理，而低级钩子"也"会看到
+        # 该事件——因此活动窗口是本窗口时在此跳过，避免双倍步进。
+        if horizontal or not delta:
+            return
+        window = self._window
+        if window is None or not window.isVisible():
+            return
+        try:
+            # `QGuiApplication` has NO `activeWindow` (that is a QApplication/Widgets
+            # API). Asking for it raised AttributeError on every global wheel notch -
+            # an exception per event, and the zoom never happened. `focusWindow()`
+            # is the QGuiApplication spelling of "the window that has keyboard
+            # focus", which is exactly the window this check needs.
+            # `QGuiApplication` "没有" `activeWindow`（那是 QApplication/Widgets 的
+            # API）。每次全局滚轮都因它抛 AttributeError——每个事件一个异常，而缩放从未
+            # 发生。`focusWindow()` 才是 QGuiApplication 里"持有键盘焦点的窗口"的说法，
+            # 正是本判断需要的窗口。
+            focused = QGuiApplication.focusWindow()
+        except RuntimeError:
+            return
+        if focused is window:
+            return
+        self.adjustCardScale(1 if delta > 0 else -1)
+
+    @Slot(result=bool)
+    def pasteTextStickers(self):
+        # Turn the clipboard's lines into text stickers in the CURRENT text group.
+        #
+        # Returns True only when the key was handled, so the caller can let an
+        # ordinary paste through otherwise. Duplicates are counted, not treated as
+        # errors: pasting the same block twice is a normal thing to do by accident.
+        # 把剪贴板的各行变成"当前"文字分组里的文字贴纸。
+        #
+        # 仅在按键被处理时返回 True，使调用方否则可以让普通粘贴通过。重复项计数而不视为
+        # 错误：把同一段文字粘两次是正常的手滑。
+        group_id = self._groups.currentId
+        if group_id < 0:
+            return False
+        store = self._adapter.backend.store
+        group = store.get_group(group_id)
+        if group is None or group.get("type") != "text":
+            return False
+        text = QGuiApplication.clipboard().text() or ""
+        if not text.strip():
+            return False
+        # `os.linesep` and every other terminator: `splitlines` is the one splitter
+        # that treats CRLF, LF and CR alike, which matters for text copied from
+        # Windows applications into a clipboard shared with other systems.
+        # 用 `splitlines` 处理所有换行符：它是唯一把 CRLF、LF、CR 同等对待的拆分方式，这对
+        # 从 Windows 应用复制、并与其它系统共享的剪贴板很重要。
+        lines = [line.strip() for line in text.splitlines()]
+        lines = [line for line in lines if line]
+        if not lines:
+            return False
+
+        before = store.count_emojis_in_group(group_id)
+        for line in lines:
+            store.add_text_emoji(group_id, line)
+        created = store.count_emojis_in_group(group_id) - before
+        if created <= 0:
+            self._emit_status(self.tr("text_duplicate"), STATUS_NORMAL_MS)
+            return True
+        self._adapter.notify_library_changed()
+        message = self._t("pasted_to", group=str(group.get("name") or ""))
+        skipped = len(lines) - created
+        if skipped > 0:
+            message += " " + self._t("import_skip_dup", count=skipped)
+        self._emit_status(message, STATUS_NORMAL_MS)
+        return True
 
     def apply_theme_palette(self):
         # Push the theme's colours into the Qt application PALETTE.
@@ -532,6 +1108,14 @@ class BackendBridge(QObject):
 
         settings = QSettings(SESSION_ORGANIZATION, SESSION_APPLICATION)
         settings.setValue("window_geometry_qml", dict(geometry or {}))
+        # Flush NOW rather than whenever the object happens to be garbage collected. A window
+        # that is shut
+        # by killing the process would otherwise lose the last write, and this is a value that
+        # is only
+        # written at the moment of exit - the worst possible time to rely on a destructor.
+        # 立刻刷盘，而不是等对象被垃圾回收时。被杀死进程关掉的窗口否则会丢掉最后一次写入，而这个值恰好在
+        # "退出那一刻"才写——最不适合依赖析构函数的时机。
+        settings.sync()
 
     @Property(bool, notify=settingsChanged)
     def alwaysOnTop(self):
@@ -622,15 +1206,29 @@ class BackendBridge(QObject):
         # Called from the settings path rather than read on every change, because
         # registration touches the operating system and a failed registration must be
         # reportable.
+        #
+        # A rejected combination is rolled back in the SETTINGS too: the field commits
+        # immediately, so by the time registration fails the file already holds a
+        # shortcut that does not work - and the next launch would fail to register it
+        # again. The value that is actually registered goes back into the file, which
+        # is the only state the application can honestly claim.
         # 热键设置变更后重新注册。
         #
         # 从设置路径调用而不是在每次变更时读取，因为注册会触碰操作系统，而失败的注册必须可被
         # 报告。
+        #
+        # 被拒绝的组合在"设置"里也会回滚：该字段是立即提交的，因此注册失败时文件里已经存着
+        # 一个不能用的快捷键——下次启动还会再次注册失败。实际注册着的那个值会被写回文件，
+        # 而那是本应用唯一能诚实宣称的状态。
         hotkey = getattr(self, "hotkey", None)
         if hotkey is None:
             return False
+        previous = hotkey.appliedStorage()
         ok = hotkey.reload()
         if not ok and hotkey.available and hotkey.sequence:
+            current = schema.to_mapping(self._adapter.settings).get("hotkey")
+            if previous and previous.get("key") and previous != current:
+                self._settings_model.commitValue("hotkey", previous)
             self._emit_status(
                 self._t("hotkey_register_failed", sequence=hotkey.sequence,
                         reason=hotkey.reason),
@@ -756,6 +1354,13 @@ class BackendBridge(QObject):
                 # 次会话里被忽略：旧键继续有效（注册的仍是它），新键永不生效，读起来就是"改快捷键没用"。
                 # 在此应用它就是缺失的那一环。
                 self.reapplyHotkey()
+            if "auto_update" in fields:
+                # The automatic check follows the switch from now on: turning it on
+                # schedules the first check, turning it off cancels a pending one.
+                # 自动检查从此跟随该开关：打开会安排首次检查，关闭会取消待定的检查。
+                updater = getattr(self, "updater", None)
+                if updater is not None:
+                    updater.apply_auto_update_setting()
             if "language" in fields:
                 self._adapter.set_language(self._adapter.settings.language)
             # `_apply_animation_settings` pushes the render-mode cap into the animator.
@@ -779,24 +1384,81 @@ class BackendBridge(QObject):
             # 在"任何"设置变更时应用，而不是只在点名那两个字段时，因为字段列表由另一个层组装，
             # 漏掉一个名字会静默恢复这个缺陷。该调用很廉价：读两个取值、赋两个属性。
             self._apply_animation_settings()
-        elif kind == "language":
-            self._apply_language_change(str(payload or ""))
+        # A "language" notification is NOT handled here. `adapter.language_changed`
+        # is connected to `_on_language_changed`, and the adapter subscribes to the
+        # same backend notification - so handling it here as well ran
+        # `_apply_language_change` TWICE per switch: the epoch advanced twice, the
+        # settings model retranslated twice and the group list reloaded twice
+        # (measured). One notification, one path.
+        # 这里"不"处理 "language" 通知。`adapter.language_changed` 已连到
+        # `_on_language_changed`，而适配器订阅的正是同一条后端通知——因此这里也处理会让每次
+        # 语言切换执行 `_apply_language_change` "两次"：纪元加二、设置模型重翻译两次、分组
+        # 列表重载两次（实测）。一条通知只走一条路径。
 
     def _on_library_changed(self):
+        # Tell the front-end to remember its scroll offset BEFORE anything is replaced.
+        # 在替换任何东西之前，请前端记住滚动偏移。
+        self.libraryAboutToChange.emit()
+        self._groups.reload()
+        self._reload_stickers()
+
+    def _on_convert_finished(self, report):
+        # A conversion rewrote rows (filename, hashes) and possibly deleted
+        # duplicates, so the grid and the group counts must be reloaded before the
+        # summary is shown - otherwise the status line describes a view that no
+        # longer matches the database.
+        # 转换改写了行（文件名、哈希），并可能删除了重复项，因此必须先重载网格与分组计数
+        # 再显示摘要——否则状态栏描述的视图已与数据库不一致。
+        self._on_library_changed()
+        reason = str(report.get("reason", ""))
+        converted = int(report.get("converted", 0))
+        failed = int(report.get("failed", 0))
+        deduped = int(report.get("deduped", 0))
+        if reason == "cancelled":
+            message = self._t("convert_cancelled", converted=converted)
+        elif reason == "empty":
+            message = self._t("convert_empty")
+        else:
+            message = self._t("convert_done", converted=converted,
+                              failed=failed, deduped=deduped)
+        self._emit_status(message, STATUS_LONG_MS)
+
+    def _schedule_import_refresh(self):
+        # Coalesce the thumbnail-list refresh during an import.
+        #
+        # `ImportService` reports one chunk per FOUR files, and each report used to
+        # trigger `groups.reload()` + a full sticker-model reset for the current
+        # group: importing 1000 files meant 250 `beginResetModel` cycles, each
+        # destroying and rebuilding every delegate, re-running the preview requests
+        # and dropping all animation registrations. Measured: 100 files caused 26
+        # full reloads. A single-shot timer at 200 ms caps that at a handful per
+        # second; the final `_on_import_finished` still performs one exact reload.
+        # 合并导入期间的列表刷新。
+        #
+        # `ImportService` 每"四"个文件报告一块，而每次报告过去都会触发 `groups.reload()` 加
+        # 当前分组的整模重置：导入 1000 个文件意味着 250 轮 `beginResetModel`，每轮都销毁并
+        # 重建全部委托、重跑预览请求、丢弃所有动画注册。实测 100 个文件造成 26 次整模重载。
+        # 200 毫秒的单次定时器把它限制到每秒少数几次；最后的 `_on_import_finished` 仍会做一次
+        # 精确重载。
+        if self._import_refresh_timer is None:
+            from PySide6.QtCore import QTimer
+
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(200)
+            timer.timeout.connect(self._on_import_refresh_timeout)
+            self._import_refresh_timer = timer
+        self._import_refresh_timer.start()
+
+    def _on_import_refresh_timeout(self):
         self._groups.reload()
         self._reload_stickers()
 
     def _on_import_chunk(self, _count):
-        # Reload after each chunk, but only the group COUNTS and the visible list.
-        #
-        # `groups.reload()` rebuilds every row, which is cheap (tens of rows) and is
-        # what makes a group's badge count climb during the import.
-        # 每块之后重新加载，但只重载分组"计数"与可见列表。
-        #
-        # `groups.reload()` 会重建每一行，代价很低（几十行），而它正是让分组角标在导入过程中
-        # 递增的原因。
-        self._groups.reload()
-        self._reload_stickers()
+        # Refresh on a throttle instead of once per four-file chunk; see
+        # `_schedule_import_refresh`.
+        # 按节流刷新，而不是每个"四文件"块刷新一次；见 `_schedule_import_refresh`。
+        self._schedule_import_refresh()
 
     def _on_import_finished(self, report):
         # Report the outcome through the status line, then reload.
@@ -807,7 +1469,16 @@ class BackendBridge(QObject):
         #
         # 重新加载才是让新贴纸出现的原因：导入直接改动存储层而不经过桥，因此没有别的机制会
         # 注意到它。
+        if self._import_refresh_timer is not None:
+            # The exact reload below supersedes any throttled one still pending.
+            # 下面的精确重载会取代任何仍在等待的节流刷新。
+            self._import_refresh_timer.stop()
         self._groups.reload()
+        # Order the batch BEFORE the model is read, so the reload already shows the
+        # new cards where they belong: newest first, or in the global sort order.
+        # 在读取模型"之前"排好这批卡片，使重载后新卡已经在其应在的位置：最新的在前，或按
+        # 全局排序顺序。
+        self._order_imported_batch(report)
         self._reload_stickers()
         parts = []
         if report.get("imported"):
@@ -823,6 +1494,95 @@ class BackendBridge(QObject):
         message = self.tr("import_nothing_new") if not parts else "; ".join(parts)
         self._emit_status(message, STATUS_LONG_MS)
 
+    def _order_imported_batch(self, report):
+        # Put a finished import's cards where the user expects them.
+        #
+        # Two behaviours, one setting: with global sorting on, the whole group is
+        # re-sorted by the chosen key (the setting's own warning says manual order
+        # will be overridden); with it off, only the new batch moves to the top and
+        # everything already placed keeps its position.
+        # 把已完成的导入放到用户预期的位置。
+        #
+        # 两种行为、一个设置：全局排序开启时，整个分组按所选依据重排（该设置自己的提示已经
+        # 说明手动顺序会被覆盖）；关闭时只把新批次移到顶部，已放置的卡片保持原位。
+        group_id = int(report.get("groupId") or -1)
+        imported = int(report.get("imported") or 0)
+        if group_id < 0 or imported <= 0:
+            return
+        store = self._adapter.backend.store
+        try:
+            if self._adapter.settings.global_sort_enabled:
+                self._apply_global_sort(group_id)
+            else:
+                store.prepend_latest_imports(group_id, imported)
+        except Exception:
+            log.exception("import: ordering the batch in group %s failed", group_id)
+
+    def _apply_global_sort(self, group_id):
+        # Sort one group by the stored global-sort preference. Returns the number of
+        # cards rewritten, or 0 when the setting is off.
+        # 按存储的全局排序偏好排序一个分组。返回重写的卡片数；设置为关闭时返回 0。
+        settings = self._adapter.settings
+        if not settings.global_sort_enabled:
+            return 0
+        return self._adapter.backend.store.sort_group_emojis(
+            group_id, by=settings.global_sort_by,
+            desc=bool(settings.global_sort_desc))
+
+    def _global_sort_after_use(self, row):
+        # With "sort by usage frequency" enabled, sending a sticker changes the order
+        # it belongs in. Only that key re-sorts on use: re-sorting by name or time on
+        # every click would rewrite a large group for no visible change.
+        # 启用"按使用频率排序"时，发送一张贴纸会改变它应在的顺序。只有该依据会在使用后重排：
+        # 每次点击都按名称或时间重排会为一次不可见的变化重写一个大分组。
+        settings = self._adapter.settings
+        if not settings.global_sort_enabled or settings.global_sort_by != "freq":
+            return
+        group_id = int((row or {}).get("group_id") or -1)
+        if group_id < 0:
+            return
+        try:
+            self._apply_global_sort(group_id)
+        except Exception:
+            log.exception("sort: the usage-frequency order failed")
+
+    @Slot(str, bool, result=int)
+    def sortGroup(self, by, desc):
+        # Sort the CURRENT group by one key, once. The original reached this through
+        # the grid's blank-area context menu; this front-end reaches it from the
+        # group tab's menu, which is reachable even when the grid is full of cards.
+        # 按一个依据"一次性"排序当前分组。原项目经网格空白处右键菜单到达；本前端从分组
+        # 标签菜单到达，那个入口在网格铺满卡片时也可以点到。
+        group_id = self._groups.currentId
+        if group_id < 0:
+            return 0
+        key = str(by or "")
+        if key not in ("name", "time", "freq"):
+            return 0
+        moved = self._adapter.backend.store.sort_group_emojis(
+            group_id, by=key, desc=bool(desc))
+        if moved:
+            self._adapter.notify_library_changed()
+            self._emit_status(self.tr("rearrange"), STATUS_BRIEF_MS)
+        return int(moved)
+
+    @Slot(int, result=int)
+    def rearrangeGroup(self, columns):
+        # One-click tidy: redistribute the current group row-first over `columns`
+        # columns. The page supplies the count because it owns the cell width and
+        # margins; computing a second formula here would let the two drift apart.
+        # 一键整理：把当前分组按行优先重新分配到 `columns` 列。列数由页面提供，因为页面
+        # 拥有单元格宽度与边距；在此再算一套公式会让两者漂移。
+        group_id = self._groups.currentId
+        if group_id < 0:
+            return 0
+        count = max(1, int(columns or 1))
+        moved = self._adapter.backend.store.rearrange_columns(group_id, count)
+        if moved:
+            self._adapter.notify_library_changed()
+            self._emit_status(self.tr("rearrange"), STATUS_BRIEF_MS)
+        return int(moved)
+
     def _on_language_changed(self, code):
         self._apply_language_change(code)
 
@@ -835,6 +1595,17 @@ class BackendBridge(QObject):
         self._language_epoch += 1
         self._settings_model.retranslate()
         self._groups.reload()
+        # The tray's menu is built from translated labels too, and it used to keep
+        # the language it was created with until a restart: `TrayService.retranslate`
+        # existed but NOTHING called it.
+        # 托盘菜单同样由已翻译的标签构建，而它过去会一直保留创建时的语言直到重启：
+        # `TrayService.retranslate` 存在，却"没有任何地方"调用它。
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            try:
+                tray.retranslate(code)
+            except Exception:
+                log.exception("bridge: tray retranslate failed")
         self._emit_status(self._compose_status(), 0)
         self.viewChanged.emit()
         self.languageChanged.emit(code)
@@ -947,6 +1718,10 @@ class BackendBridge(QObject):
         return self._importer
 
     @Property(QObject, constant=True)
+    def converter(self):
+        return self._converter
+
+    @Property(QObject, constant=True)
     def tray(self):
         return self._tray
 
@@ -960,7 +1735,7 @@ class BackendBridge(QObject):
 
     # ---- stickers / 贴纸 -------------------------------------------------
 
-    @Property(str, notify=libraryChanged)
+    @Property(str, notify=keywordChanged)
     def keyword(self):
         return self._keyword
 
@@ -970,7 +1745,42 @@ class BackendBridge(QObject):
         if text == self._keyword:
             return
         self._keyword = text
+        # A dedicated notification: `libraryChanged` is structural (rows added or
+        # removed), while the highlight must redraw on every keystroke.
+        # 专用通知：`libraryChanged` 是结构性的（行增删），而高亮必须在每次按键后重绘。
+        self.keywordChanged.emit()
         self._reload_stickers()
+
+    @Slot(str, str, result=str)
+    def highlightText(self, text, keyword):
+        # Render `text` with every case-insensitive occurrence of `keyword` wrapped
+        # in a highlight span, for `Text.StyledText`.
+        #
+        # The text is HTML-ESCAPED first and the needle is escaped the same way, so
+        # sticker content can never become markup. The regex is built from the escaped
+        # needle, so a keyword containing `&` or `<` still matches the escaped text.
+        # 把 `text` 中的每一处 `keyword`（不区分大小写）包进高亮 span，供
+        # `Text.StyledText` 使用。
+        #
+        # 文本先做 HTML 转义，关键词按同样方式转义，因此贴纸内容永远无法变成标记。正则由
+        # 转义后的关键词构建，所以含 `&` 或 `<` 的关键词仍能匹配转义后的文本。
+        import html
+        import re
+
+        source = str(text or "")
+        needle = str(keyword or "").strip()
+        if not needle:
+            return html.escape(source)
+        escaped = html.escape(source)
+        escaped_needle = html.escape(needle)
+        try:
+            pattern = re.compile(re.escape(escaped_needle), re.IGNORECASE)
+        except re.error:
+            return escaped
+        return pattern.sub(
+            lambda match: ('<font color="#E6A700"><b>'
+                           + match.group(0) + "</b></font>"),
+            escaped)
 
     def _reload_stickers(self):
         group_id = self._groups.currentId
@@ -987,19 +1797,50 @@ class BackendBridge(QObject):
         # Built here rather than in QML because it needs translated strings with
         # placeholders, and QML string formatting of translated text is exactly
         # where a translator's placeholders get lost.
+        #
+        # `count` is the number of rows ACTUALLY in the grid, which `stats` cannot
+        # answer: the All view folds duplicate content hashes and a keyword filters
+        # by name/text, while `stats` counts raw rows and ignored the keyword
+        # completely - a 3-row text group with one matching card reported "3
+        # stickers" in the search status. The sticker model is loaded before this
+        # runs, so its row count IS the displayed count; `stats` still supplies the
+        # library-wide total.
         # 在此构建而非在 QML 里，因为它需要带占位符的已翻译字符串，而 QML 对已翻译文本的
         # 字符串格式化恰恰是译者占位符容易丢失的地方。
+        #
+        # `count` 是网格中"实际"的行数，而 `stats` 回答不了它："全部"视图会折叠重复内容哈希，
+        # 关键字会按名称/文字过滤，而 `stats` 统计的是原始行数且完全忽略关键字——一个 3 行的
+        # 文字分组在搜索到 1 张匹配卡片时，状态栏报的是"3 个表情包"。贴纸模型在本方法运行前
+        # 已经加载，因此它的行数"就是"显示中的数量；`stats` 仍提供全库总数。
         group_id = self._groups.currentId
         if group_id < 0:
             scope = self.tr("all_group")
         else:
             scope = self.groupDisplayName(group_id) or self.tr("all_group")
+        shown = self._stickers.count
+        if self._keyword:
+            # No count query at all for a search: the model already holds exactly
+            # the matching rows.
+            # 搜索时完全不需要计数查询：模型已恰好持有匹配的行。
+            return self._t("search_result", group=scope, keyword=self._keyword,
+                           count=shown)
         stats = self._adapter.backend.stats(
             None if group_id < 0 else group_id, self._keyword)
-        if self._keyword:
-            return self._t("search_result", group=scope,
-                           keyword=self._keyword, count=stats["total"])
-        return self._t("emoji_count", group=scope, count=stats["total"],
+        if group_id < 0:
+            # The All view shows one card per picture, so its count can be smaller
+            # than the number of stored rows. Saying so is what keeps "N stickers"
+            # from looking like a bug when the user knows the library holds more:
+            # the original disclosed the folded duplicates and the rewrite dropped
+            # that sentence.
+            # "全部"视图每张图只显示一张卡，因此它的计数可能小于存储行数。说明这一点，
+            # 才能让"N 个表情包"在用户知道库里有更多时不像一个缺陷：原项目披露了被折叠的
+            # 重复项，而重写版丢掉了那句话。
+            stored = int(stats.get("total") or 0)
+            folded = stored - shown
+            if folded > 0:
+                return self._t("emoji_count_folded", group=scope, count=shown,
+                               total=stored, folded=folded)
+        return self._t("emoji_count", group=scope, count=shown,
                        total=stats["all_total"])
 
     @Slot(int, result=str)
@@ -1016,7 +1857,13 @@ class BackendBridge(QObject):
         if group is None or not group.get("is_builtin"):
             return name
         all_id = self._adapter.backend.store._all_group_id()
-        key = "all_group" if group_id == all_id else "default_group"
+        is_all = group_id == all_id
+        role = (store_schema.ROLE_ALL if is_all else store_schema.ROLE_DEFAULT)
+        if not store_schema.builtin_name_is_default(group.get("name"), role):
+            # The user renamed this builtin: show their name, not the translation.
+            # 用户改过这个内置组的名字：显示其名字，而不是翻译。
+            return name
+        key = "all_group" if is_all else "default_group"
         translated = self._adapter.tr(key)
         return translated or name
 
@@ -1024,9 +1871,23 @@ class BackendBridge(QObject):
     def selectGroup(self, group_id):
         self._groups.select(group_id)
         self._reload_stickers()
-        if self._adapter.settings.remember_group:
-            name = "" if group_id < 0 else self._groups.nameOf(group_id)
-            self._adapter.save_session(last_group_name=name)
+        # "All" is a view, not a group, so selecting it must not overwrite the
+        # remembered group: the original only wrote the name while a real group was
+        # selected, which is what made "reopen on the last group I used" work after a
+        # detour through All.
+        # "全部"是视图而非分组，因此选中它不得覆盖记住的分组：原项目只在选中真实分组时
+        # 写名字，这正是"绕道全部之后仍能回到上次用的分组"成立的原因。
+        if self._adapter.settings.remember_group and group_id >= 0:
+            name = self._groups.nameOf(group_id)
+            # Only write when the remembered group actually changed. A settings
+            # write is a full read-merge-fsync-replace of the JSON file (measured
+            # 7.4 ms on the GUI thread), and re-clicking the already-selected group
+            # used to pay it for a value that was already there.
+            # 仅在记住的分组"确实变了"时写入。一次设置写入是对 JSON 文件的完整
+            # "读取-合并-fsync-替换"（GUI 线程实测 7.4 毫秒），而重复点击已选中的分组过去
+            # 会为一个本来就存在的值付这项代价。
+            if name != (self._adapter.settings.last_group_name or ""):
+                self._adapter.save_session(last_group_name=name)
 
     def _restore_group(self):
         if not self._adapter.settings.remember_group:
@@ -1035,6 +1896,60 @@ class BackendBridge(QObject):
             self._groups.selectByName(self._adapter.settings.last_group_name
                                      or "")
         self._reload_stickers()
+
+    # ---- an older library met an existing one / 旧素材库遇到已存在的库 ------
+    #
+    # The backend decides whether there is anything to ask about (it knows the candidate
+    # folders and which
+    # ones the user has already refused); the front-end only renders the question. See
+    # `Backend.pending_legacy_merge` for why the question is asked only when this library
+    # already has
+    # stickers.
+    # 后端决定是否有可问之事（它知道候选目录以及用户已拒绝过哪些）；前端只负责呈现这个问题。为何仅在本库
+    # 已有贴纸时才发问，见 `Backend.pending_legacy_merge`。
+
+    @Slot(result="QVariantMap")
+    def legacyMergeCandidate(self):
+        try:
+            return self._adapter.backend.pending_legacy_merge()
+        except Exception:
+            log.exception("bridge: checking for a legacy library failed")
+            return {}
+
+    @Slot(str, result="QVariantMap")
+    def mergeLegacyLibrary(self, directory):
+        # Merge and let the library notification refresh the models: `notify("library")` inside
+        # the backend
+        # travels through `library_changed`, which reloads the group bar and the grid exactly once.
+        # 合并，并让素材库通知刷新模型：后端内的 `notify("library")` 经 `library_changed` 传递，恰好
+        # 重载一次分组栏与网格。
+        summary = {"groups": 0, "stickers": 0, "texts": 0, "duplicates": 0,
+                   "missing": 0, "failed": 0, "path": directory}
+        try:
+            summary = self._adapter.backend.merge_legacy_library(directory)
+        except Exception:
+            log.exception("bridge: merging the legacy library failed")
+            self._emit_status(self.tr("legacy_merge_failed"), STATUS_LONG_MS)
+            return summary
+        # `trArgs` takes a JSON STRING, not a dict - it `json.loads` its argument. A dict here
+        # silently
+        # degraded to "no placeholders", which rendered the literal `{stickers}` in the status bar.
+        # `trArgs` 接收的是 JSON "字符串"而不是字典——它会对参数做 `json.loads`。传字典会静默退化为"没有
+        # 占位符"，于是状态栏显示出字面的 `{stickers}`。
+        self._emit_status(self.trArgs("legacy_merge_done", json.dumps({
+            "stickers": summary.get("stickers", 0) + summary.get("texts", 0)})), STATUS_LONG_MS)
+        return summary
+
+    @Slot(str, result=bool)
+    def dismissLegacyMerge(self, directory):
+        # Record a permanent "no" for this folder; the next start will not ask again.
+        # 对该目录记录永久的"不"；下次启动不再询问。
+        try:
+            self._adapter.backend.dismiss_legacy_merge(directory)
+            return True
+        except Exception:
+            log.exception("bridge: recording the refused legacy library failed")
+            return False
 
     # ---- group management / 分组管理 --------------------------------------
     #
@@ -1066,7 +1981,16 @@ class BackendBridge(QObject):
             # 存储层会拒绝"目录已被另一个分组占用"的名称，这与行重复是不同的问 题，也正是否则
             # 会让两个分组共用一个目录的情形。
             return self._group_result(False, "group_name_unusable")
-        self._on_library_changed()
+        # The reload itself arrives through `adapter.library_changed`, which this
+        # bridge connects to `_on_library_changed`. Calling `_on_library_changed`
+        # here as well reloaded the group list AND reset the sticker model TWICE
+        # per mutation (measured: 2 x `groups.reload`, 2 x `_stickers.load`, 2 x
+        # `stats`, and 2 QML delegate rebuilds), because `notify_library_changed`
+        # synchronously re-enters this object through the adapter.
+        # 重新加载本身经 `adapter.library_changed` 到达，本桥已把它连到
+        # `_on_library_changed`。在此再调一次会让每次变更重载分组列表并重置贴纸模型"两次"
+        # （实测 2 次 `groups.reload`、2 次 `_stickers.load`、2 次 `stats`，以及两轮 QML 委托
+        # 重建），因为 `notify_library_changed` 会经适配器同步回到本对象。
         self._adapter.notify_library_changed()
         return self._group_result(True, "group_created", {"name": name, "id": created})
 
@@ -1078,16 +2002,18 @@ class BackendBridge(QObject):
             return self._group_result(False, "group_missing")
         if not new_name or new_name == group["name"]:
             return self._group_result(False, "group_name_unchanged", group)
-        if group["is_builtin"]:
-            # A builtin group's name is the one the schema's roles resolve to, so
-            # renaming it would break `ensure_builtin_groups` on the next open.
-            # 内置分组的名称是 schema 角色所解析到的那个，重命名它会让下次打开时的
-            # `ensure_builtin_groups` 失效。
-            return self._group_result(False, "group_builtin_locked", group)
+        # Builtin groups ARE renameable. Their identity is the `builtin_role` column,
+        # not the name, so a rename cannot break lookups - and the previous release
+        # allowed it. Refusing it here also made the stored name of a renamed legacy
+        # group unreachable, because the display layer translated every builtin.
+        # 内置分组"可以"重命名。它们的身份是 `builtin_role` 列而不是名称，因此改名不会破坏
+        # 查找——上一版也允许这么做。在此拒绝还会让旧库中被改过名的内置组连名字都不可见，
+        # 因为显示层翻译了每一个内置组。
         if not self._adapter.backend.store.rename_group(group_id, new_name):
             error = self._adapter.backend.store.last_group_error
             return self._group_result(False, _group_error_key(error), group)
-        self._on_library_changed()
+        # See `createGroup` for why the reload is NOT called here explicitly.
+        # 为什么此处不显式重载，见 `createGroup`。
         self._adapter.notify_library_changed()
         return self._group_result(True, "group_renamed",
                                  {"name": new_name, "id": group_id})
@@ -1105,18 +2031,50 @@ class BackendBridge(QObject):
         # 知道，而不是之后。
         count = self._adapter.backend.store.count_emojis_in_group(group_id)
         was_current = self._groups.currentId == group_id
+        # Where to land after deleting the selected group: the tab BEFORE it, like the
+        # original. Falling back to "All" every time moved the user to a different
+        # place than they were working in.
+        # 删除当前分组后落到哪里：它"前面"那个标签，与原版一致。每次都回退到"全部"，会把
+        # 用户带离他正在工作的地方。
+        previous_id = -1
+        try:
+            ordered = [g["id"] for g
+                       in self._adapter.backend.store.get_all_groups()]
+            position = ordered.index(group_id)
+            if position > 0:
+                previous_id = ordered[position - 1]
+        except (ValueError, TypeError):
+            previous_id = -1
         if not self._adapter.backend.store.delete_group(group_id):
             return self._group_result(False, "group_delete_failed", group)
-        self._on_library_changed()
+        # See `createGroup` for why the reload is NOT called here explicitly.
+        # 为什么此处不显式重载，见 `createGroup`。
         self._adapter.notify_library_changed()
         if was_current:
             # Leaving the deleted group selected would show an empty grid for a group
             # that no longer exists.
             # 让已删除的分组保持选中，会为一个不再存在的分组显示空网格。
-            self._groups.select(-1)
+            self._groups.select(previous_id)
             self._reload_stickers()
+            if self._adapter.settings.remember_group and previous_id >= 0:
+                name = self._groups.nameOf(previous_id) or ""
+                if name and name != (self._adapter.settings.last_group_name or ""):
+                    self._adapter.save_session(last_group_name=name)
         return self._group_result(True, "group_deleted",
                                  {"name": group["name"], "count": count})
+
+    @Slot(int, int, result=bool)
+    def reorderGroup(self, group_id, new_index):
+        # Move one group tab to a new position. The store owns the `sort_order`
+        # rewrite and refuses the pinned "All" row, so the QML drag only has to say
+        # where the tab was dropped.
+        # 把一个分组标签移到新位置。存储层负责重写 `sort_order` 并拒绝固定的"全部"行，因此
+        # QML 的拖动只需说明标签落在了哪里。
+        moved = self._adapter.backend.store.reorder_group(
+            int(group_id), int(new_index))
+        if moved:
+            self._adapter.notify_library_changed()
+        return bool(moved)
 
     @Slot(int, result="QVariantMap")
     def groupInfo(self, group_id):
@@ -1137,7 +2095,10 @@ class BackendBridge(QObject):
             "count": self._adapter.backend.store.count_emojis_in_group(group["id"]),
         }
 
-    @Slot(int, result="QVariantList")
+    # Same defect as `currentImportGroupId`: the decorator declared a parameter the method does
+    # not take.
+    # 与 `currentImportGroupId` 同一类缺陷：装饰器声明了方法并不接受的参数。
+    @Slot(result="QVariantList")
     def textGroups(self):
         # Text groups, for the "where does this text sticker go" chooser.
         # 文字分组，供"这张文字贴纸放哪"的选择器使用。
@@ -1196,7 +2157,8 @@ class BackendBridge(QObject):
         if after == before:
             return {"ok": False, "messageKey": "text_duplicate",
                     "message": self.tr("text_duplicate")}
-        self._on_library_changed()
+        # See `createGroup` for why the reload is NOT called here explicitly.
+        # 为什么此处不显式重载，见 `createGroup`。
         self._adapter.notify_library_changed()
         return {"ok": True, "messageKey": "text_created",
                 "message": self.tr("text_created"),
@@ -1280,9 +2242,38 @@ class BackendBridge(QObject):
 
     @Slot(int)
     def copySticker(self, sticker_id):
-        # Text stickers copy their text; image stickers copy the file, which is
-        # what a chat application can paste as a picture.
-        # 文字贴纸复制其文字；图片贴纸复制文件，聊天软件才能作为图片粘贴。
+        # Put one sticker on the clipboard, in the mode the settings ask for.
+        #
+        # # Why there are two modes at all
+        #
+        # Chat clients disagree about what a paste means. A file URL is what QQ and
+        # WeChat turn into a picture, and it is also the only form that keeps an
+        # animation intact. Some clients ignore a URL and need real image bytes.
+        # The original project therefore offered both and, in image mode, wrote the
+        # raw `image/gif` bytes AND a first-frame bitmap (CF_DIB) AND the URL: an
+        # `image/gif` payload alone is not a standard clipboard format, so clients
+        # ignore it and fall back to sending a file attachment.
+        #
+        # # Why oversized GIFs get a temporary downscaled copy
+        #
+        # A 1920x1920 GIF pasted into a chat window becomes a file attachment instead
+        # of an animated sticker on most clients. The store already knows how to write
+        # a downscaled copy for this exact purpose; this was the one call site that
+        # never used it, which is why the original's hard-won fix was missing here.
+        # 按设置要求的模式把一张贴纸放进剪贴板。
+        #
+        # # 为什么存在两种模式
+        #
+        # 聊天软件对"粘贴"的理解并不一致。文件 URL 是 QQ 与微信会转换成图片的形式，也是唯一
+        # 能保住动画的形式。有些客户端忽略 URL，需要真正的图片字节。因此原项目两种都提供，
+        # 并在图片模式下同时写入 `image/gif` 原始字节、首帧位图（CF_DIB）与 URL：单独的
+        # `image/gif` 载荷不是标准剪贴板格式，客户端会忽略它并退回发送文件附件。
+        #
+        # # 为什么超大 GIF 要写一份降采样的临时副本
+        #
+        # 1920x1920 的 GIF 粘贴到聊天窗口后，在多数客户端会变成文件附件而不是动画表情。
+        # 存储层已经知道如何为此写一份降采样副本；这里正是唯一从未使用它的调用点，也正是
+        # 原项目那个来之不易的修复在此缺失的原因。
         row = self._stickers.rowById(sticker_id)
         if not row:
             return
@@ -1290,19 +2281,152 @@ class BackendBridge(QObject):
         if text:
             QGuiApplication.clipboard().setText(text)
             self._adapter.backend.store.increment_use_count(sticker_id)
+            self._global_sort_after_use(row)
             self._emit_status(self.tr("clipboard_copied"), STATUS_BRIEF_MS)
             return
-        path = self._adapter.backend.store.emoji_filepath(row)
+
+        store = self._adapter.backend.store
+        path = store.emoji_filepath(row)
         if not path:
             self._emit_status(self.tr("clipboard_copy_failed"), STATUS_NORMAL_MS)
             return
+
+        # The send copy is the file path the clipboard will reference: the original
+        # file unless it is an oversized GIF, in which case it is a downscaled temp
+        # file that `cleanup_send_temps` removes at shutdown.
+        # 发送副本就是剪贴板将引用的文件路径：通常是原文件；若它是超大 GIF，则是一份降采样
+        # 临时文件，由 `cleanup_send_temps` 在退出时清理。
+        send_path = path
+        try:
+            if store.is_oversized_gif(path):
+                send_path = store.make_send_copy(path) or path
+        except Exception:
+            log.exception("copy: oversized send copy failed for %s", path)
+            send_path = path
+
+        mime = self._build_clipboard_mime(send_path)
+        if mime is None:
+            self._emit_status(self.tr("clipboard_copy_failed"), STATUS_NORMAL_MS)
+            return
+        QGuiApplication.clipboard().setMimeData(mime)
+        store.increment_use_count(sticker_id)
+        self._global_sort_after_use(row)
+        self._emit_status(self._copied_status(row), STATUS_NORMAL_MS)
+
+    def _build_clipboard_mime(self, path):
+        # Build the clipboard payload for one image file, or None when the file
+        # cannot be decoded for the requested mode.
+        #
+        # The mode is read from the APPLIED settings, so a change in the settings
+        # window takes effect on the next click without a restart - the same
+        # contract every other setting follows.
+        # 为一个图片文件构建剪贴板载荷；在所选模式下无法解码该文件时返回 None。
+        #
+        # 模式取自"已应用"的设置，因此设置窗口里的改动用下一次点击即生效、无需重启——与其它
+        # 所有设置遵循同一契约。
         from PySide6.QtCore import QMimeData, QUrl
+        from PySide6.QtGui import QImage
+
+        mode = int(getattr(self._adapter.settings, "send_mode", schema.SEND_MODE_FILE))
+        mime = QMimeData()
+        urls = [QUrl.fromLocalFile(path)]
+
+        if mode != schema.SEND_MODE_IMAGE:
+            mime.setUrls(urls)
+            return mime
+
+        # Image-data mode. A GIF is read as raw bytes as well, because that is the
+        # only payload that keeps its animation; the bitmap is the fallback every
+        # client understands.
+        # 图片数据模式。GIF 还会按原始字节读取，因为那是唯一能保住动画的载荷；位图则是所有
+        # 客户端都理解的回退。
+        from gifmanager.core.imaging import signatures
+
+        if signatures.has_gif_signature(path):
+            try:
+                with open(path, "rb") as handle:
+                    mime.setData("image/gif", handle.read())
+            except OSError as exc:
+                log.warning("copy: cannot read %s -> %s", path, exc)
+                return None
+            frame = QImage(path)
+            if not frame.isNull():
+                mime.setImageData(frame)
+            else:
+                log.warning("copy: QImage cannot decode %s (bitmap fallback skipped)",
+                            path)
+            mime.setUrls(urls)
+            return mime
+
+        image = QImage(path)
+        if image.isNull():
+            log.warning("copy: QImage cannot decode %s", path)
+            return None
+        mime.setImageData(image)
+        # The URL is attached as well: a client that ignores image data still gets
+        # something it can paste, which is strictly better than an empty clipboard.
+        # 同时附带 URL：忽略图片数据的客户端仍能拿到可粘贴的内容，这严格优于空剪贴板。
+        mime.setUrls(urls)
+        return mime
+
+    def _copied_status(self, row):
+        # "Copied (path): name" - the original's status line, which named both the
+        # mode and the sticker so the user could tell WHICH clipboard payload they
+        # just got. A bare "copied" left image mode indistinguishable from file mode.
+        # "已复制（路径）：名称"——原项目的状态行，同时说明模式与贴纸，使用户能分辨自己刚拿到
+        # 的是哪种剪贴板载荷。一句光秃秃的"已复制"会让图片模式与文件模式无法区分。
+        mode = int(getattr(self._adapter.settings, "send_mode", schema.SEND_MODE_FILE))
+        mode_key = "copied_image" if mode == schema.SEND_MODE_IMAGE else "copied_path"
+        name = str(row.get("original_name") or row.get("text_content") or "")
+        return self._t("copied_msg", mode=self._t(mode_key), name=name)
+
+    @Slot(int, result=bool)
+    def startFileDrag(self, sticker_id):
+        # Drag a sticker OUT of the window as a real file.
+        #
+        # The original attached a file URL to a `QDrag` on the card, so the sticker
+        # could be dropped into a chat window or the desktop. A QML `Drag.Automatic`
+        # would need `mimeData`, and Qt's conversion of a per-type map is where a
+        # file URL becomes app-specific guesswork; building the `QMimeData` here with
+        # `setUrls` is the one form Windows and every desktop target agree on, and it
+        # is the same call the clipboard path already uses.
+        #
+        # It BLOCKS in a nested event loop until the drop finishes, which is exactly
+        # how Qt's own QML drag works; the caller must not expect another mouse event
+        # afterwards.
+        # 把贴纸作为"真实文件"拖出窗口。
+        #
+        # 原项目在卡片上给 `QDrag` 附带文件 URL，使贴纸能被拖进聊天窗口或桌面。QML 的
+        # `Drag.Automatic` 需要 `mimeData`，而 Qt 对"按类型映射"的转换正是文件 URL 变成
+        # 应用特定猜测的地方；在此用 `setUrls` 构建 `QMimeData` 是 Windows 与每个桌面目标
+        # 都认同的唯一形式，也是剪贴板路径已经在用的同一个调用。
+        #
+        # 它会阻塞在嵌套事件循环里直到放置结束，这正是 Qt 自己的 QML 拖拽的工作方式；调用方
+        # 不得期待之后还有鼠标事件。
+        row = self._stickers.rowById(sticker_id)
+        if not row:
+            return False
+        path = self._adapter.backend.store.emoji_filepath(row)
+        window = self._window
+        if not path or window is None:
+            return False
+        from PySide6.QtCore import QMimeData, QUrl
+        from PySide6.QtGui import QDrag
 
         mime = QMimeData()
         mime.setUrls([QUrl.fromLocalFile(path)])
-        QGuiApplication.clipboard().setMimeData(mime)
-        self._adapter.backend.store.increment_use_count(sticker_id)
-        self._emit_status(self.tr("clipboard_copied"), STATUS_BRIEF_MS)
+        # Plain text as well: a target that does not accept files can still receive
+        # something meaningful instead of silently rejecting the drop.
+        # 同时附带纯文本：不接受文件的目标仍能拿到有意义的内容，而不是静默拒绝这次放置。
+        mime.setText(row.get("original_name") or path)
+        drag = QDrag(window)
+        drag.setMimeData(mime)
+        try:
+            drag.exec(Qt.CopyAction)
+        except Exception:
+            log.exception("drag: the native file drag failed")
+            return False
+        return True
 
     @Slot(int)
     def sendSticker(self, sticker_id):
@@ -1320,11 +2444,88 @@ class BackendBridge(QObject):
         self.copySticker(sticker_id)
         if not self._adapter.settings.auto_input:
             return
-        result = self._paste_into_chat()
+        self._dispatch_paste()
+
+    def _dispatch_paste(self):
+        # Hand the paste sequence to a worker thread.
+        #
+        # The platform's paste is `sleep(60ms)` for the clipboard to settle plus
+        # three 20 ms holds around the synthetic Ctrl+V - about 120 ms of
+        # `time.sleep` ON THE GUI THREAD, on EVERY card click with `auto_input`
+        # enabled, which is the default. These platform calls are plain OS calls
+        # with no Qt objects involved, so they may run on a worker; everything that
+        # reads window or focus state is captured here, on the GUI thread, first.
+        # The pool has ONE thread so two fast clicks cannot interleave two Ctrl+V
+        # sequences.
+        # 把粘贴序列交给工作线程。
+        #
+        # 平台粘贴是"为剪贴板落地 sleep(60 毫秒)"加人工 Ctrl+V 前后各 20 毫秒的按压，
+        # 即每次点击在"GUI 线程"上约 120 毫秒的 `time.sleep`；而 `auto_input` 默认开启。
+        # 这些平台调用是纯操作系统调用、不涉及 Qt 对象，因此可以放在工作线程；所有读取窗口
+        # 或焦点状态的步骤都先在 GUI 线程捕获。线程池只有"一个"线程，使两次快速点击不会
+        # 交错两条 Ctrl+V 序列。
+        from PySide6.QtCore import QRunnable
+
+        target = self._focus_target()
+        manager = 0
+        if self._window is not None:
+            try:
+                manager = int(self._window.winId())
+            except Exception:
+                manager = 0
+        input_backend = self._adapter.backend.input_backend()
+        available = bool(getattr(input_backend, "available", False))
+        bridge = self
+
+        class _PasteJob(QRunnable):
+            def run(self):
+                try:
+                    bridge._deliver_paste(target, manager, input_backend, available)
+                except Exception:
+                    log.exception("send: the paste job failed")
+
+        pool = self._paste_pool()
+        if pool is None:
+            # No Qt pool (extremely early call): fall back to the inline path
+            # rather than dropping the paste entirely.
+            # 没有 Qt 线程池（极早的调用）：回退到内联路径，而不是完全丢弃这次粘贴。
+            self._deliver_paste(target, manager, input_backend, available)
+            return
+        pool.start(_PasteJob())
+
+    def _paste_pool(self):
+        # Lazily created, one worker, private to the bridge.
+        # 惰性创建、单工作线程、由本桥私有。
+        if self._send_pool is None:
+            from PySide6.QtCore import QThreadPool
+
+            pool = QThreadPool(self)
+            pool.setMaxThreadCount(1)
+            self._send_pool = pool
+        return self._send_pool
+
+    def _deliver_paste(self, target, manager, input_backend, available):
+        # Runs on the paste worker thread; touches no Qt object.
+        # 在粘贴工作线程上运行；不触碰任何 Qt 对象。
+        if target and target != manager and available:
+            try:
+                input_backend.bring_to_front(target)
+            except Exception:
+                log.exception("send: bring_to_front failed")
+        result = self._adapter.backend.auto_send_after(60)
         if not result.get("ok"):
             reason = result.get("reason") or ""
-            if reason:
+            if result.get("skipped") == "password":
+                self.pasteSkipped.emit("password")
+            elif reason:
                 log.info("send: paste not delivered: %s", reason)
+
+    def _on_paste_skipped(self, kind):
+        # GUI thread, via the queued signal. Says WHY nothing was pasted: a silent
+        # no-op after a click reads like a broken send button.
+        # GUI 线程，经排队信号。它说明"为何"没有粘贴：点击后的静默无操作读起来像发送按钮坏了。
+        if kind == "password":
+            self._emit_status(self._t("paste_skipped_password"), STATUS_LONG_MS)
 
     @Slot(float)
     def adjustCardScale(self, delta):
@@ -1349,7 +2550,36 @@ class BackendBridge(QObject):
         # `setValue` 只为设置对话框的"应用"按钮暂存草稿，因此旧代码调整了一个从未被应用的值：网格读的
         # 是"已应用"的设置，看不到变化，手势看起来完全失效。`commitValue` 只强制转换并应用这一个字段，
         # 不打扰任何其他草稿。
-        self._settings_model.commitValue("card_scale", round(scaled * 100))
+        # Immediate in memory, persisted once when the gesture settles.
+        #
+        # `persist=False` skips the settings-file write for this step; the
+        # single-shot timer below writes it 300 ms after the last notch. A write
+        # is a read-merge-fsync-replace of the JSON file (measured 7.4 ms), and a
+        # fast wheel zoom otherwise paid that on the GUI thread for EVERY step.
+        # 立即在内存中生效，手势稳定后持久化一次。
+        #
+        # `persist=False` 跳过这一步的设置文件写入；下面的单次定时器会在最后一格滚轮之后
+        # 300 毫秒写入一次。一次写入是对 JSON 文件的"读取-合并-fsync-替换"（实测 7.4 毫秒），
+        # 而快速滚轮缩放否则会为"每一格"在 GUI 线程上付这项代价。
+        self._settings_model.commitValue("card_scale", round(scaled * 100),
+                                         persist=False)
+        if self._scale_persist_timer is None:
+            from PySide6.QtCore import QTimer
+
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(CARD_SCALE_PERSIST_MS)
+            timer.timeout.connect(self._persist_card_scale)
+            self._scale_persist_timer = timer
+        self._scale_persist_timer.start()
+
+    def _persist_card_scale(self):
+        # Flush the current applied settings (the zoom steps applied above) once.
+        # 把当前已应用的设置（上面应用的那些缩放手势步骤）写入一次。
+        try:
+            self._adapter.apply_settings(self._adapter.settings, persist=True)
+        except Exception:
+            log.exception("bridge: persisting the card scale failed")
 
     @Slot(int, str, result=bool)
     def renameSticker(self, sticker_id, new_name):
@@ -1357,8 +2587,14 @@ class BackendBridge(QObject):
         row = self._stickers.rowById(sticker_id)
         if not row or not new_name or new_name == row.get("original_name"):
             return False
-        self._adapter.backend.store.rename_emoji(sticker_id, new_name)
-        self._adapter.notify_library_changed()
+        store = self._adapter.backend.store
+        store.rename_emoji(sticker_id, new_name)
+        refreshed = store.get_emoji(sticker_id)
+        # In-place when the row is on screen: a full reload would reset the model,
+        # and a reset drops the selection and the scroll position.
+        # 行在屏幕上时就地更新：完整重载会重置模型，而重置会丢掉选中集与滚动位置。
+        if refreshed is None or not self._stickers.replaceRow(refreshed):
+            self._adapter.notify_library_changed()
         return True
 
     @Slot(int, str, result=bool)
@@ -1367,33 +2603,59 @@ class BackendBridge(QObject):
         row = self._stickers.rowById(sticker_id)
         if not row or not text or text == row.get("text_content"):
             return False
-        self._adapter.backend.store.update_text_content(sticker_id, text)
-        self._adapter.notify_library_changed()
+        store = self._adapter.backend.store
+        store.update_text_content(sticker_id, text)
+        refreshed = store.get_emoji(sticker_id)
+        if refreshed is None or not self._stickers.replaceRow(refreshed):
+            self._adapter.notify_library_changed()
         return True
 
     @Slot(int, result=bool)
     def deleteSticker(self, sticker_id):
-        # A sticker stored in several groups is one picture, so every copy goes:
-        # deleting only the visible one is what made "delete" look like it did
-        # nothing in an earlier release.
-        # 存于多个分组的贴纸是同一张图，因此所有副本一起删除：只删可见的那一份正是早前版本
-        # "删除"看起来毫无效果的原因。
+        # Delete ONE sticker, scoping the deletion to the view the user is in.
+        #
+        # In a concrete group a card is one row in that group, and deleting it must
+        # leave the same picture in every other group: that is what the group is for.
+        # In the All view a card stands for every row folded by content hash, so the
+        # only comprehensible result is "the picture is gone".
+        #
+        # The previous version expanded to every copy in BOTH views, which read as a
+        # fix for "delete does not delete" in the All view and silently destroyed the
+        # user's library in every other one.
+        # 删除一张贴纸，并把删除范围限定在用户所在的视图。
+        #
+        # 在具体分组里，一张卡就是该分组的一行，删除它必须保留其它分组中的同一张图——
+        # 这正是分组的用途。在"全部"视图里，一张卡代表按内容哈希折叠出的所有行，因此
+        # 唯一讲得通的结果是"这张图没了"。
+        #
+        # 上一版在"两种"视图里都展开到所有副本：这在"全部"视图里像是对"删除删不掉"的修复，
+        # 在其余任何视图里都在静默摧毁用户的素材库。
         row = self._stickers.rowById(sticker_id)
         if not row:
             return False
-        ids = self._adapter.backend.store.ids_sharing_content_hash([sticker_id])
-        removed = self._adapter.backend.store.delete_emojis(sorted(set(ids)))
+        store = self._adapter.backend.store
+        ids = [sticker_id]
+        if self._groups.currentId < 0:
+            ids = store.ids_sharing_content_hash([sticker_id]) or ids
+        removed = store.delete_emojis(sorted(set(ids)))
         self._adapter.notify_library_changed()
         return removed > 0
 
     @Slot(result=bool)
     def deleteSelection(self):
+        # Delete the current selection, expanding to copies only in the All view —
+        # the same rule as `deleteSticker`, and for the same reason: a selection made
+        # inside a group is a selection of rows in that group.
+        # 删除当前选择，只在"全部"视图展开到副本——与 `deleteSticker` 同一条规则、同一个
+        # 理由：在分组里做出的选择就是该分组里的行。
         ids = self._stickers.selectedIds()
         if not ids:
             return False
-        expanded = self._adapter.backend.store.ids_sharing_content_hash(ids)
-        removed = self._adapter.backend.store.delete_emojis(
-            sorted(set(expanded)))
+        store = self._adapter.backend.store
+        expanded = ids
+        if self._groups.currentId < 0:
+            expanded = store.ids_sharing_content_hash(ids)
+        removed = store.delete_emojis(sorted(set(expanded)))
         self._adapter.notify_library_changed()
         return removed > 0
 
@@ -1513,34 +2775,49 @@ class BackendBridge(QObject):
     # 真正的意思，而且可以用存储层的术语表达。最初的设计接收数值偏移量，而不发明一种存储层并不
     # 存在的排序就无法实现它。
 
-    @Slot(int, int, result="QVariantMap")
-    def reorderSticker(self, sticker_id, target_sticker_id):
-        # Move `sticker_id` to sit where `target_sticker_id` is.
-        #
-        # The target's stored position is READ and the dragged card is placed there,
-        # which shifts the target down. Reading rather than recomputing is deliberate: the
-        # front-end's idea of order and the store's must not be able to disagree, and the
-        # only authority on where a card currently sits is the store.
-        # 把 `sticker_id` 移到 `target_sticker_id` 所在的位置。
-        #
-        # "读取"目标已存储的位置并把被拖的卡片放在那里，这会把目标往下推。刻意读取而非重新计算：
-        # 前端的顺序概念与存储层的不得产生分歧，而一张卡片当前位置的唯一权威是存储层。
-        return self._reorder_sticker(sticker_id, target_sticker_id, 0)
+    # ---- drag reorder / 拖拽重排 ------------------------------------------
+    #
+    # # Why these rewrite the WHOLE visual order
+    #
+    # The store is column-major and the model transposes it to row-major for the grid. "Move
+    # this card to
+    # the target's stored (column, order)" therefore does NOT put it beside the target on
+    # screen: two cards
+    # in one column land in different ROWS of the transposed grid, which is why reorders used
+    # to arrive at
+    # positions the user never pointed at. The front-end knows the real (visual) order and the
+    # column count,
+    # so it hands over the complete new sequence and the store writes it back round-robin -
+    # which transposes
+    # to exactly that sequence.
+    # # 为什么这些槽重写"整个视觉顺序"
+    #
+    # 存储是列主序，而模型为网格转置成行主序。因此"把这张卡移到目标的存储（列, 位置）"并不能让它在屏幕上
+    # 落在目标旁边：同一列的两张卡片在转置后的网格里处于不同的行——这正是重排结果总是落在用户并未指向的位置
+    # 的原因。前端知道真实的（视觉）顺序与列数，因此交出完整的新序列，由存储层按轮转写回——转置回来恰好就是
+    # 那个序列。
 
-    @Slot(int, int, result="QVariantMap")
-    def reorderStickerAfter(self, sticker_id, target_sticker_id):
-        # The after-target variant: the dragged card lands one row later, which is
-        # what a drop on the target's trailing half means. The store inserts at a
-        # row index, so "after" is the target's own index plus one.
-        # "放到目标之后"的变体：被拖卡片落在目标后一行，这正是拖到目标后半的含义。存储层
-        # 按行号插入，因此"之后"即目标行号加一。
-        return self._reorder_sticker(sticker_id, target_sticker_id, 1)
+    @Slot(int, int, int, result="QVariantMap")
+    def reorderSticker(self, sticker_id, target_sticker_id, columns):
+        # Place the dragged card immediately BEFORE the target in the visual order.
+        # 把被拖卡片放到目标在视觉顺序中的紧邻"之前"。
+        return self._reorder_sticker(sticker_id, target_sticker_id, 0, columns)
 
-    def _reorder_sticker(self, sticker_id, target_sticker_id, offset):
-        # The shared reorder body: read the target's stored (column, order),
-        # refuse the no-ops, insert with the requested offset.
-        # 重排的公共主体：读取目标已存储的（列, 位置），拒绝无意义的操作，按请求的偏移
-        # 插入。
+    @Slot(int, int, int, result="QVariantMap")
+    def reorderStickerAfter(self, sticker_id, target_sticker_id, columns):
+        # The trailing-half variant: immediately AFTER the target.
+        # 落在目标后半时的变体：紧邻"之后"。
+        return self._reorder_sticker(sticker_id, target_sticker_id, 1, columns)
+
+    def _visual_order(self):
+        # The order the user actually sees: the model's row order.
+        # 用户真正看到的顺序：模型的行顺序。
+        return [row["id"] for row in
+                (self._stickers.row(index) for index in range(self._stickers.count))]
+
+    def _reorder_sticker(self, sticker_id, target_sticker_id, offset, columns):
+        # Shared body: refuse the no-ops, move one id in the visual order, persist the whole order.
+        # 公共主体：拒绝无意义的操作，在视觉顺序中移动一个 id，再持久化整个顺序。
         if sticker_id == target_sticker_id:
             return {"ok": False, "messageKey": "reorder_same",
                     "message": self.tr("reorder_same")}
@@ -1551,32 +2828,70 @@ class BackendBridge(QObject):
                     "message": self.tr("sticker_missing")}
         if dragged.get("group_id") != target.get("group_id"):
             # Reordering ACROSS groups is a move, which is a different operation with a
-            # different effect on the filesystem. Refused rather than silently treated as
-            # one, because "I dragged it next to that card" does not mean "move it to
-            # another group".
-            # 跨分组重排是"移动"，那是一个对文件系统效果不同的操作。明确拒绝而不是静默当作移动
-            # 处理，因为"我把它拖到那张卡旁边"并不意味着"把它移到另一个分组"。
+            # different effect on
+            # the filesystem. Refused rather than silently treated as one, because "I dragged
+            # it next to
+            # that card" does not mean "move it to another group".
+            # 跨分组重排是"移动"，那是一个对文件系统效果不同的操作。明确拒绝而不是静默当作移动处理，因为
+            # "我把它拖到那张卡旁边"并不意味着"把它移到另一个分组"。
             return {"ok": False, "messageKey": "reorder_cross_group",
                     "message": self.tr("reorder_cross_group")}
-
-        target_col = target.get("col_index")
-        if target_col is None:
-            # The target is unplaced (the packer owns it). Destination = its own column is
-            # the only meaningful reading, and the packer will re-run on the next load.
-            # 目标是未放置的（由摊列器拥有）。目的地 = 它自己的列是唯一有意义的解读，而摊列器会
-            # 在下次加载时重跑。
-            target_col = 0
-        target_order = int(target.get("sort_order") or 0) + offset
-        moved = self._adapter.backend.store.set_emoji_column(
-            sticker_id, int(target_col), target_order)
+        order = self._visual_order()
+        if sticker_id not in order or target_sticker_id not in order:
+            return {"ok": False, "messageKey": "sticker_missing",
+                    "message": self.tr("sticker_missing")}
+        order.remove(sticker_id)
+        insert_at = order.index(target_sticker_id) + (1 if offset else 0)
+        order.insert(insert_at, sticker_id)
+        moved = self._adapter.backend.store.set_visual_order(
+            int(dragged.get("group_id")), order, columns)
         if not moved:
             return {"ok": False, "messageKey": "reorder_failed",
                     "message": self.tr("reorder_failed")}
-        self._on_library_changed()
+        # See `createGroup` for why the reload is NOT called here explicitly.
+        # 为什么此处不显式重载，见 `createGroup`。
         self._adapter.notify_library_changed()
         return {"ok": True, "messageKey": "reorder_done",
                 "message": self.tr("reorder_done"),
-                "column": int(target_col), "order": target_order}
+                "target": int(target_sticker_id), "after": bool(offset)}
+
+    @Slot(int, int, int, result="QVariantMap")
+    def swapSticker(self, sticker_id, target_sticker_id, columns):
+        # Exchange two cards' (column, position) - the "drop on the middle of a card" gesture.
+        #
+        # Distinct from the insert path on purpose: dropping BETWEEN two cards shifts them,
+        # dropping ON one
+        # exchanges places. The front-end decides which by where the cursor is inside the
+        # target cell (see
+        # `_hitTestGrid`), so the two operations never have to be inferred from each other here.
+        # 交换两张卡片的（列, 位置）——即"拖到卡片正中"的手势。
+        #
+        # 与插入路径刻意分开：落在"两张之间"会挪动它们，落在"某张之上"则互换位置。前端按光标在目标单元格内
+        # 的位置决定是哪一种（见 `_hitTestGrid`），因此这里无需从一种操作推断另一种。
+        if sticker_id == target_sticker_id:
+            return {"ok": False, "messageKey": "reorder_same",
+                    "message": self.tr("reorder_same")}
+        dragged = self._stickers.rowById(sticker_id)
+        target = self._stickers.rowById(target_sticker_id)
+        if not dragged or not target:
+            return {"ok": False, "messageKey": "sticker_missing",
+                    "message": self.tr("sticker_missing")}
+        if dragged.get("group_id") != target.get("group_id"):
+            return {"ok": False, "messageKey": "reorder_cross_group",
+                    "message": self.tr("reorder_cross_group")}
+        order = self._visual_order()
+        if sticker_id not in order or target_sticker_id not in order:
+            return {"ok": False, "messageKey": "sticker_missing",
+                    "message": self.tr("sticker_missing")}
+        first, second = order.index(sticker_id), order.index(target_sticker_id)
+        order[first], order[second] = order[second], order[first]
+        if not self._adapter.backend.store.set_visual_order(
+                int(dragged.get("group_id")), order, columns):
+            return {"ok": False, "messageKey": "reorder_failed",
+                    "message": self.tr("reorder_failed")}
+        self._adapter.notify_library_changed()
+        return {"ok": True, "messageKey": "reorder_done",
+                "message": self.tr("reorder_done")}
 
     @Slot(result=bool)
     def canReorder(self):
@@ -1615,7 +2930,80 @@ class BackendBridge(QObject):
         if width == self._viewport_width:
             return
         self._viewport_width = width
-        self._reload_stickers()
+        # A width change only matters to the column packer. Reloading the sticker
+        # model here reset EVERY delegate on every resize for nothing: measured
+        # 37.3 ms synchronous inside `setViewportWidth` on a 256-row IMAGE group,
+        # where the masonry does not even exist and the packer has nothing left to
+        # place. Reload only when the pack actually assigned something; a text
+        # group whose cards are all placed renders from the stored columns, which
+        # a narrower window does not change.
+        # 宽度变化只对摊列器有意义。在这里重载贴纸模型会在每次缩放时把所有委托重置一遍，而
+        # 毫无收益：在 256 行的"图片"分组上实测 `setViewportWidth` 内部同步耗时 37.3 毫秒，
+        # 而那种分组甚至没有瀑布流、摊列器也没有剩下可放置的卡片。仅在摊列"确实"分配了东西时
+        # 才重载；卡片全部已放置的文字分组按存储的列渲染，窗口变窄并不改变它们。
+        changed = self._pack_text_columns()
+        # A text masonry also has to FOLLOW the width once its cards are placed; see
+        # the method's comment for the frozen-layout bug this repairs.
+        # 文字瀑布流在卡片已放置后还必须"跟随"宽度；被冻住的布局缺陷见该方法注释。
+        if self._reflow_text_columns():
+            changed = True
+        if changed:
+            self._stickers.load(self._groups.currentId, self._keyword)
+            self._emit_status(self._compose_status())
+
+    def _reflow_text_columns(self):
+        # Re-flow a text group's masonry when the window width changed enough that the
+        # stored column count no longer fits (or leaves room for another column).
+        #
+        # 1.0.6 did exactly this on a 150 ms debounce: narrowing merged overflowing
+        # columns, widening added as many as fitted. The rewrite only packed UNPLACED
+        # cards, so once a group had been laid out its masonry was frozen: shrinking
+        # the window clipped the last column and widening left a blank strip.
+        # 当窗口宽度变化到"存储的列数放不下"（或还能多放一列）时，重新排布文字分组的
+        # 瀑布流。
+        #
+        # 1.0.6 正是在 150 毫秒防抖后这样做：缩窄合并溢出列，拉宽则补足能放下的列数。
+        # 重写版只摊列"未放置"的卡片，因此分组一旦排过版，它的瀑布流就被冻住了：窗口
+        # 缩窄会裁掉最后一列，拉宽则留下一条空白。
+        group_id = self._groups.currentId
+        if group_id < 0 or self._keyword:
+            return False
+        if self._viewport_width <= 0:
+            return False
+        store = self._adapter.backend.store
+        group = store.get_group(group_id)
+        if group is None or group.get("type") != "text":
+            return False
+        usable = self._viewport_width - 2 * self._grid_margin()
+        if usable <= 0:
+            return False
+        rows = store.get_emojis_by_group(group_id)
+        if not rows:
+            return False
+        from gifmanager.core import grid_layout
+        from gifmanager.frontend.qml import models as sticker_models
+
+        def width_of(row):
+            text = row.get("text_content") or ""
+            if text:
+                return sticker_models.text_natural_width(text)
+            return sticker_models.TEXT_IMAGE_CARD_WIDTH
+
+        desired = grid_layout.fit_column_count(
+            rows, usable, sticker_models.TEXT_MASONRY_SPACING, width_of)
+        current = int(store.text_max_col(group_id)) + 1
+        if desired == current:
+            return False
+        moved = store.rearrange_columns(group_id, desired)
+        if moved:
+            log.info("masonry: %s columns -> %s for group %s (width %s)",
+                     current, desired, group_id, self._viewport_width)
+        return moved > 0
+
+    def _grid_margin(self):
+        from gifmanager.frontend.qml.theme import METRICS
+
+        return METRICS["gridMargin"]
 
     def _pack_text_columns(self):
         # Assign unplaced cards against the reported viewport width. Called from
@@ -1693,6 +3081,17 @@ class BackendBridge(QObject):
             return ""
         return self._adapter.backend.store.emoji_filepath(row) or ""
 
+    @Slot(int, int, result="QVariantList")
+    def stickerIdsInRange(self, first, last):
+        # Ids of a row range in one call. The page's in-viewport list uses this
+        # instead of `model.index()` + `model.data()` per cell, which cost 2-3
+        # Python round trips per card and was re-evaluated on scroll and on every
+        # selection change.
+        # 一次调用取得一段行区间的 id。页面的在屏列表用它替代每格的
+        # `model.index()` 加 `model.data()`——那是每张卡片 2-3 次 Python 往返，且会在
+        # 滚动时与每次选择变化时重算。
+        return self._stickers.idsInRange(first, last)
+
     @Slot(str, int, result=str)
     def previewUrlFor(self, path, edge):
         # A provider rather than the file's own `file://` URL, because loading a 5-8 MB animated
@@ -1742,6 +3141,54 @@ class BackendBridge(QObject):
         if not row:
             return 0
         return len(self._adapter.backend.store.get_emoji_copies(row))
+
+    @Slot(int, result="QVariantList")
+    def copiesForSticker(self, sticker_id):
+        # The stored copies of one picture, one entry per group, for the All view's
+        # "which copies should go?" dialog. Group names come from the store rather
+        # than from the model, because the copies live in groups that are not on
+        # screen — including text groups never shown in the All view.
+        # 同一张图存储的每一份副本、每分组一条，供"全部"视图的"删哪些副本？"对话框使用。
+        # 分组名取自存储层而不是模型，因为这些副本位于并不在屏幕上的分组里——包括"全部"
+        # 视图从不显示的文字分组。
+        row = self._stickers.rowById(sticker_id)
+        if not row:
+            return []
+        store = self._adapter.backend.store
+        copies = store.get_emoji_copies(row)
+        all_id = store._all_group_id()
+        result = []
+        for copy in copies:
+            group = store.get_group(copy.get("group_id")) or {}
+            group_id = int(copy.get("group_id") or 0)
+            if group_id == all_id:
+                continue
+            result.append({
+                "id": int(copy["id"]),
+                "groupId": group_id,
+                "groupName": str(group.get("name") or ""),
+                "name": str(copy.get("original_name") or ""),
+            })
+        return result
+
+    @Slot("QVariantList", result=bool)
+    def deleteStickerCopies(self, copy_ids):
+        # Delete exactly the copies the user checked. Separate from `deleteSticker`
+        # because the checked set is the user's decision, not something to re-derive
+        # from a content hash after the dialog closed.
+        # 精确删除用户勾选的那些副本。与 `deleteSticker` 分开，因为勾选集是用户的决定，
+        # 而不是对话框关闭后还要从内容哈希重新推导的东西。
+        ids = []
+        for value in copy_ids or []:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return False
+        removed = self._adapter.backend.store.delete_emojis(sorted(set(ids)))
+        self._adapter.notify_library_changed()
+        return removed > 0
 
     # ---- selection / 选择 ------------------------------------------------
 
@@ -1799,6 +3246,19 @@ class BackendBridge(QObject):
     @Property(float, notify=settingsChanged)
     def hoverZoom(self):
         return float(self._adapter.settings.hover_zoom)
+
+    @Property(float, notify=settingsChanged)
+    def scrollSensitivity(self):
+        # How far one wheel notch moves the content, as a multiple of the platform's own delta.
+        #
+        # Read by the library page's wheel handlers rather than applied in Python, because
+        # scrolling is a
+        # presentation concern: the same setting could mean something else in another front-end.
+        # 一格滚轮移动内容多远，以平台自身增量的倍数表示。
+        #
+        # 由表情库页的滚轮处理器读取，而不是在 Python 里施加，因为滚动是呈现层关注点：同一设置在另一个
+        # 前端里可能意味着别的。
+        return float(self._adapter.settings.scroll_sensitivity)
 
     @Property(int, notify=settingsChanged)
     def nameFontSize(self):
@@ -1935,7 +3395,7 @@ class BackendBridge(QObject):
         # same string the platform layer registers and the settings file keeps.
         # Qt 键码对应的可移植按键名，使 QML 热键字段存储的字符串与平台层注册、设置文件
         # 保存的完全一致。
-        from gifmanager.frontend.qt.widgets.hotkey_capture import key_from_qt
+        from gifmanager.frontend.qt.hotkey_capture import key_from_qt
 
         return key_from_qt(qt_key) or ""
 
@@ -2012,7 +3472,7 @@ class BackendBridge(QObject):
         # 待捕获期间处理一个按键事件。被消费时返回 True。
         from PySide6.QtCore import Qt
 
-        from gifmanager.frontend.qt.widgets.hotkey_capture import key_from_qt
+        from gifmanager.frontend.qt.hotkey_capture import key_from_qt
 
         key = event.key()
         # A bare modifier is not a hotkey: the user is on the way to a combination, so the event is
@@ -2313,6 +3773,85 @@ class BackendBridge(QObject):
         self.dialogRequested.emit(str(kind), str(title), str(body))
 
     @Slot()
+    def ensureGpuProbe(self):
+        # Probe once, when the settings window opens. The adapter list is already
+        # available synchronously from the registry; this call adds the per-process
+        # usage that needs PowerShell, so the section is useful without the user
+        # having to press "detect".
+        # 设置窗口打开时探测一次。适配器列表已经能同步从注册表取到；这次调用补充需要
+        # PowerShell 的按进程使用情况，使用户不必先按"检测"就能看到有用的信息。
+        if self._gpu_probe_done or self._gpu_probe_running:
+            return
+        self.detectGpu()
+
+    @Slot()
+    def detectGpu(self):
+        # Enumerate adapters and this process's GPU usage OFF the GUI thread.
+        #
+        # The original Widgets dialog froze for up to 12 seconds on this button; the
+        # probe here is the same PowerShell/CIM query, so it must not run on the
+        # thread that paints the window.
+        # 在 GUI 线程"之外"枚举适配器并查询本进程的 GPU 使用情况。
+        #
+        # 原 Widgets 对话框在这个按钮上最多冻结 12 秒；这里的探测是同样的
+        # PowerShell/CIM 查询，因此绝不能跑在绘制窗口的线程上。
+        if self._gpu_probe_running:
+            return
+        self._gpu_probe_running = True
+        self._emit_status(self.tr("gpu_detecting"), STATUS_LONG_MS)
+
+        def work():
+            try:
+                info = self._adapter.backend.gpu_adapters(include_process=True)
+            except Exception:
+                log.exception("gpu: the background probe failed")
+                info = {"installed": [], "process": []}
+            # Emitting from this thread is safe: the receiver lives in the GUI
+            # thread, so Qt queues the delivery.
+            # 从本线程发射是安全的：接收者位于 GUI 线程，Qt 会排队投递。
+            self.gpuProbeFinished.emit(info)
+
+        import threading
+
+        threading.Thread(target=work, name="GpuProbe", daemon=True).start()
+
+    def _apply_gpu_probe(self, info):
+        self._gpu_probe_running = False
+        self._gpu_probe_done = True
+        installed = [str(name) for name in (info or {}).get("installed", [])]
+        self._settings_model.refreshGpu()
+        if installed:
+            self._emit_status(
+                self._t("gpu_adapters_found", list=" / ".join(installed)),
+                STATUS_NORMAL_MS)
+        else:
+            self._emit_status(self._t("gpu_adapters_none"), STATUS_LONG_MS)
+
+    @Slot()
+    def checkForUpdates(self):
+        # Manual "check for updates", requested from the tray menu or the About page.
+        # The dialog performs the check itself; the bridge only says "show it".
+        # 手动的"检查更新"，由托盘菜单或关于页请求。检查由对话框自己完成，桥只说"显示它"。
+        self.updateRequested.emit()
+
+    def _on_update_available(self, result):
+        # A newer release was found. If the window is hidden the user would otherwise
+        # never see the update dialog, so the tray says it out loud - exactly what the
+        # original project's balloon did.
+        # 发现了更新的版本。若窗口是隐藏的，用户否则永远看不到更新对话框，因此由托盘说出来
+        # ——正是原项目气泡所做的事。
+        tray = getattr(self, "_tray", None)
+        version_text = str((result or {}).get("latest") or "")
+        message = self._t("update_bubble_msg", version=version_text)
+        if tray is not None and tray.available:
+            try:
+                tray.showMessage(message, 6000)
+                return
+            except Exception:
+                log.exception("update: the tray balloon failed")
+        self._emit_status(message, STATUS_LONG_MS)
+
+    @Slot()
     def importStickers(self):
         # Begin an import into the CURRENT group.
         #
@@ -2445,13 +3984,56 @@ class BackendBridge(QObject):
         return {"started": bool(started), "reason": "" if started else "refused",
                 "groupId": group["id"], "groupName": group["name"]}
 
+    @Slot(result="QVariantList")
+    def qqEmojiAccounts(self):
+        # The QQ accounts this machine can import from, as data for the import
+        # dialog. Empty on any platform without QQ (the layout is a Windows fact),
+        # which is why the dialog hides the section instead of showing an empty box.
+        # 本机可导入的 QQ 账号，作为导入对话框的数据。没有 QQ 的平台上为空（该目录布局
+        # 是 Windows 的事实），因此对话框隐藏这一段，而不是显示一个空框。
+        from gifmanager import platform as platform_layer
+
+        try:
+            return list(platform_layer.qq_emoji_accounts())
+        except Exception:
+            log.exception("import: the QQ scan failed")
+            return []
+
+    @Slot(str, int, result="QVariantMap")
+    def importQqEmoji(self, folder, group_id):
+        # Import one QQ account's personal emoji folder into a group.
+        #
+        # The folder goes through the normal import path, so duplicate detection,
+        # conversion, progress and cancellation are the same code that a file
+        # selection uses - the only QQ-specific part is where the files are found.
+        # 把一个 QQ 账号的个人表情目录导入某个分组。
+        #
+        # 该目录走常规导入路径，因此查重、转换、进度与取消都是文件选择所用的同一套代码——
+        # 唯一 QQ 特有的部分只是"文件在哪里"。
+        import os
+
+        path = str(folder or "")
+        if not path or not os.path.isdir(path):
+            self._emit_status(self.tr("import_qq_none"), STATUS_NORMAL_MS)
+            return {"started": False, "reason": "missing"}
+        return self.importFilesInto([path], int(group_id))
+
     @Slot(result=str)
     def importFileFilter(self):
         # The file-dialog filter string, from the same table the importer uses.
         # 文件对话框过滤字符串，来自导入器所用的同一张表。
         return self._importer.filter
 
-    @Slot(int, result=int)
+    # NO parameter in the decorator. It used to say `@Slot(int, result=int)` while taking no
+    # argument, and
+    # QML calls it with none: every open of the import dialog logged
+    #     ImportDialog.qml:210: Error: Insufficient arguments
+    # and the preset group was never applied.
+    # 装饰器里"没有"参数。它过去写作 `@Slot(int, result=int)` 却不接受参数，而 QML 用零个参数调用：每次打开
+    # 导入对话框都会记录
+    #     ImportDialog.qml:210: Error: Insufficient arguments
+    # 于是预选分组从未生效。
+    @Slot(result=int)
     def currentImportGroupId(self):
         # The group the import dialog should preselect: the one the library is
         # showing when it holds images, otherwise the first image group.
@@ -2618,9 +4200,36 @@ class BackendBridge(QObject):
 
     @Slot()
     def quit(self):
+        # Save the geometry on EVERY exit path.
+        #
+        # The window's `onClosing` handler is the only other writer, and it runs only
+        # when the title-bar ✕ is used; the tray's "quit" and Ctrl+Q call this slot
+        # directly, so a user who dragged the window and then quit from the tray got
+        # the previous position back on the next launch.
+        # 在"每一条"退出路径上保存几何。
+        #
+        # 窗口的 `onClosing` 处理器是另一个写入者，而它只在用标题栏 ✕ 时运行；托盘的"退出"
+        # 与 Ctrl+Q 直接调用本槽，于是拖动过窗口、再从托盘退出的用户下次会拿到旧位置。
+        self._save_window_geometry()
         app = QGuiApplication.instance()
         if app is not None:
             app.quit()
+
+    def _save_window_geometry(self):
+        window = self._window
+        if window is None:
+            return
+        try:
+            self.saveWindowGeometry({
+                "x": int(window.x()),
+                "y": int(window.y()),
+                "width": int(window.width()),
+                "height": int(window.height()),
+            })
+        except RuntimeError:
+            # The QML window may already be gone during teardown.
+            # 拆除期间 QML 窗口可能已经不存在。
+            pass
 
 
 __all__ = ["BackendBridge", "STATUS_BRIEF_MS", "STATUS_LONG_MS",

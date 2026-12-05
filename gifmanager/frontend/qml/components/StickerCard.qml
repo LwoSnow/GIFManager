@@ -31,6 +31,9 @@ Item {
     property string source: ""
     property bool isText: false
     property string textContent: ""
+    // Active search keyword, so text stickers can highlight their matches.
+    // 当前搜索关键词，使文字贴纸能高亮命中处。
+    property string highlightKeyword: ""
     property bool isSelected: false
 
     // Image-card edge length, scaled by the setting. Declared as a property so
@@ -73,9 +76,29 @@ Item {
     // the release.
     // 拖拽生命周期：开始、一串光标位置（页面自行命中测试——QML DropArea 的投递不可
     // 靠，原因记录在页面）、以及松开。
-    signal dragStarted(int stickerId)
+    // The start POSITION travels with the signal: the page keeps the floating preview alive with a
+    // heartbeat that repeats the last known position, and without a real starting point that
+    // heartbeat has
+    // nothing to send for the first 120 ms - it sent (0,0) and the preview jumped to the
+    // window's top-left
+    // corner, which is one of the ways a stray "block" appeared away from the cursor.
+    // 起始"位置"随信号一起传递：页面用心跳重复最后已知位置来维持悬浮预览，而没有真实起点时，心跳在前 120ms
+    // 无处可发——它曾发送 (0,0)，使预览跳到窗口左上角，这也是"远离光标处出现一块东西"的成因之一。
+    // The ready-to-use preview URL travels with the signal. The page cannot build it: the provider URL
+    // carries a hash prefix that lives in the animator's registry, and `previewUrlFor` takes a PATH, not an
+    // id - a page-side guess would silently resolve to an empty picture, which is what a "ghost card"
+    // without a sticker looks like.
+    // 可直接使用的预览 URL 随信号传递。页面无法自行构造它：提供器 URL 带有动画器注册表里的哈希前缀，而
+    // `previewUrlFor` 接收的是"路径"而不是 id——页面侧的猜测会静默解析为空图，而"没有贴纸的幽灵卡片"正是
+    // 这个样子。
+    signal dragStarted(int stickerId, real sceneX, real sceneY, string previewUrl)
     signal dragMoved(int stickerId, real sceneX, real sceneY)
     signal dragEnded(int stickerId, real sceneX, real sceneY)
+    // Ctrl+drag starts a NATIVE file drag, so the sticker can be dropped into a chat
+    // window or the desktop - the original project's `QDrag` with a file URL.
+    // Ctrl+拖动启动"原生文件拖拽"，使贴纸能拖进聊天窗口或桌面——原项目的带文件 URL 的
+    // `QDrag`。
+    signal externalDragRequested(int stickerId)
 
     // Drag-to-select in edit mode, forwarded to the page because the gesture spans cards.
     //
@@ -102,6 +125,13 @@ Item {
     // 场景坐标所基于的元素。由页面设为其窗口。
     property Item positionRoot: null
 
+    // Dim the card while IT is the one being dragged: the floating preview shows what is
+    // moving, and the
+    // slot it came from has to read as "in flight" rather than as a second, solid card.
+    // 当"本卡片"正被拖动时减淡它：悬浮预览显示正在移动的东西，而它来自的槽位必须读作"正在拖走"，而不是
+    // 第二张实心卡片。
+    opacity: card.dragStickerId === card.stickerId && card.dragStickerId >= 0 ? 0.35 : 1.0
+
     // True when this card is playing an animation rather than showing a still.
     // Set by `registerAnimation`, which asks the animator whether this sticker
     // has frames.
@@ -113,16 +143,21 @@ Item {
     //
     // # Why a list rather than a geometric test
     //
-    // Registration used to follow this item's `visible` property, assuming `GridView` hides delegates
+    // Registration used to follow this item's `visible` property, assuming `GridView` hides
+    // delegates
     // that scroll out of sight. Measured with 60 GIF stickers and about 32 on screen: ALL 60 stayed
-    // registered. Once the registry exceeds the animator's cap ("the last N registrations advance"),
+    // registered. Once the registry exceeds the animator's cap ("the last N registrations
+    // advance"),
     // the winners are the most recently bound cards - and while scrolling down those are the ones
     // entering at the BOTTOM, so the cards above the fold froze. That is the report: "at two thirds
     // down, only the lower half animates".
     //
-    // A geometric test from the card side could not replace it: the view positions delegates through an
-    // internal wrapper, so every delegate item reported `y == 0` in measurement. The page, however, can
-    // compute the visible index range arithmetically from `contentY`, `cellHeight` and its column count
+    // A geometric test from the card side could not replace it: the view positions delegates
+    // through an
+    // internal wrapper, so every delegate item reported `y == 0` in measurement. The page,
+    // however, can
+    // compute the visible index range arithmetically from `contentY`, `cellHeight` and its
+    // column count
     // - which is the same arithmetic its hit test already relies on.
     //
     // 页面认为在屏幕上的贴纸，以 id 列表给出。
@@ -171,7 +206,21 @@ Item {
 
     Connections {
         target: card.app ? card.app.animator : null
-        function onFrameChanged() { card.refreshFrame() }
+        // ONLY this card's frame changes are acted on. `frameChanged` is the
+        // animator's property-notify signal and says nothing about WHICH card
+        // moved, so listening to it made every card re-read `frameKey` and
+        // re-assign `Image.source` on every tick - and on every register /
+        // unregister during a scroll. `frameAdvanced` carries the ids that
+        // actually advanced (measured: a 0.1 s scroll went from 1153 `frameKey`
+        // calls to a few dozen).
+        // 只对"本卡"的帧变化做出反应。`frameChanged` 是动画器的属性通知信号，并不说明是哪张卡
+        // 动了，监听它会让每张卡在每次 tick 上重读 `frameKey` 并重新赋值 `Image.source`——滚动
+        // 期间每一次 register/unregister 也一样。`frameAdvanced` 携带真正推进的 id（实测：
+        // 0.1 秒滚动从 1153 次 `frameKey` 调用降到几十次）。
+        function onFrameAdvanced(ids) {
+            if (card.animated && ids && ids.indexOf(card.stickerId) >= 0)
+                card.refreshFrame()
+        }
         // A decode finished in the background. Retry registration, because this card may have
         // asked to animate while its GIF was still decoding and been told "nothing yet" — it
         // showed its still thumbnail and was never registered, so without this the animation
@@ -226,6 +275,12 @@ Item {
                                          : ""
 
     onInViewportChanged: {
+        // A recycled delegate can enter the viewport under a pointer that never
+        // sent it an `exited` event (scrolling under a still cursor, or a model
+        // reset), which left the hover zoom and highlight stuck on.
+        // 被回收的委托可能在指针从未给它发过 `exited` 的情况下进入视口（光标静止时滚动，
+        // 或模型重置），这会让悬停放大与高亮卡住不散。
+        card.hoveredNow = false
         if (inViewport)
             registerAnimation()
         else
@@ -233,6 +288,7 @@ Item {
     }
 
     onStickerIdChanged: {
+        card.hoveredNow = false
         releaseAnimation()
         if (inViewport)
             registerAnimation()
@@ -293,7 +349,15 @@ Item {
             anchors.centerIn: parent
             width: parent.width - 24
             visible: card.isText
-            text: card.displayText
+            // Rich text only while a search is active; the highlight spans come from
+            // the bridge, which escapes the sticker text before wrapping matches.
+            // 仅在搜索时使用富文本；高亮 span 来自桥，它在包裹命中之前已转义贴纸文本。
+            textFormat: (card.highlightKeyword !== "" && card.isText)
+                        ? Text.StyledText : Text.PlainText
+            text: (card.highlightKeyword !== "" && card.app)
+                  ? card.app.highlightText(card.displayText,
+                                           card.highlightKeyword)
+                  : card.displayText
             wrapMode: Text.Wrap
             // Text stays left-aligned; the anchors center the block.
             // 文本保持左对齐；锚点使文字块居中。
@@ -394,7 +458,14 @@ Item {
         width: parent.width
         height: card.nameFontSize + 10
         visible: card.showName && !card.isText
-        text: card.name
+        // The name strip highlights too, so an image search shows WHERE it matched.
+        // Qt honours `elide` for styled text as well; the font metrics are unchanged.
+        // 名称条同样高亮，使图片搜索能看出命中在哪。Qt 对富文本同样支持 `elide`，字体度量不变。
+        textFormat: (card.highlightKeyword !== "" && card.app)
+                    ? Text.StyledText : Text.PlainText
+        text: (card.highlightKeyword !== "" && card.app)
+              ? card.app.highlightText(card.name, card.highlightKeyword)
+              : card.name
         elide: Text.ElideRight
         horizontalAlignment: Text.AlignHCenter
         color: theme.textMuted
@@ -421,7 +492,7 @@ Item {
         // 缺了它，指针一离开卡片，按下就被隐式交还给指针下的其他元素，于是扫选在第一个
         // 单元格边界就断掉——而它丢失的那些移动没有到达任何地方，这就是选择会迟滞并最终停住的
         // 原因。普通模式下关闭，使网格仍能通过拖拽滚动。
-        preventStealing: card.editMode
+        preventStealing: card.editMode || externalDragArmed
 
         // Named so a check can find the interactive area of a card and deliver real mouse events
         // to it. Without a name there is no way to test selection at all: `findChildren(QObject)`
@@ -438,23 +509,43 @@ Item {
         // 拖拽阈值记账。超过阈值后委托项（`dragTarget`）跟随光标作视觉反馈，而光标的
         // 场景坐标流式发给页面——命中测试由页面负责。
         property point pressPoint
-        property point slotOrigin
         property bool dragging: false
+        // Ctrl+drag is a NATIVE drag-out. It is gated by a modifier because the same
+        // press must still be able to scroll the grid and to reorder cards, and three
+        // gestures cannot share one unmodified press.
+        // Ctrl+拖动是"原生"拖出。用修饰键作为门控，因为同一次按下还必须能滚动网格和重排
+        // 卡片，而三个手势无法共用一次无修饰的按下。
+        property bool externalDragArmed: false
+        property bool externalDrag: false
 
-        // The delegate hands itself over, so the card can move it while dragging
-        // and snap it back afterwards.
-        // 委托把自身交出，使卡片能在拖拽时移动它、结束后让它弹回。
-        drag.target: card.reorderEnabled ? card.dragTarget : null
-        drag.axis: Drag.XAndYAxis
-        drag.threshold: 10
-
-
+        // NO `drag.target` here, and no native window either.
+        //
+        // The delegate used to be dragged itself: a `GridView` recycles delegates by index, so an item
+        // that leaves its slot is re-bound to another model row mid-gesture (the "card turns all white"
+        // report), and delegate stacking is creation order (a card dragged towards the bottom-right was
+        // painted UNDER the cards it passed).
+        //
+        // The visual that replaced it was a top-level `QWidget`, which produced four more failures in a
+        // row - a white card, a preview stuck at a random position, a missing preview, and a light patch
+        // left over the library. All four are the compositor drawing a window this application does not
+        // control. The drag is now rendered by an item in the page (`LibraryPage.dragGhost`), which this
+        // card only feeds with positions; see the note there for the trade-off.
+        // 此处"没有" `drag.target`，也没有原生窗口。
+        //
+        // 委托过去被直接拖动：`GridView` 按索引回收委托，离开槽位的元素会在手势进行中被重新绑定到另一行
+        // （"卡片变成全白"的报告），而委托层级是创建顺序（往右下拖的卡片会被压在经过的卡片"之下"）。
+        //
+        // 取代它的视觉反馈是一个顶层 `QWidget`，而它又带来四次失败——白色卡片、预览卡在随机位置、预览
+        // 消失、素材库上留下浅色痕迹。四者都是"合成器绘制本应用控制不了的窗口"。现在拖拽由页面里的元素
+        // （`LibraryPage.dragGhost`）绘制，本卡片只向它提供位置；代价见那里的说明。
         onPressed: function (mouse) {
             pressPoint = Qt.point(mouse.x, mouse.y)
-            slotOrigin = card.dragTarget
-                         ? Qt.point(card.dragTarget.x, card.dragTarget.y)
-                         : Qt.point(0, 0)
             dragging = false
+            externalDrag = false
+            // Ctrl+drag = native drag-out. Cancel mode is never an external drag.
+            // Ctrl+拖动 = 原生拖出。编辑模式永远不是外部拖拽。
+            externalDragArmed = !card.editMode && card.path !== ""
+                                && (mouse.modifiers & Qt.ControlModifier) !== 0
             // In edit mode the press LATCHES the sweep direction, so the page knows which way
             // every card the pointer crosses should go. Doing it here rather than on release is
             // what makes a click and a sweep the same code path: a click is simply a sweep that
@@ -467,7 +558,8 @@ Item {
 
         onPositionChanged: function (mouse) {
             // In edit mode the pointer belongs to the sweep, and this card OWNS the gesture (see
-            // `preventStealing`), so every move is reported to the page as a scene position. The page
+            // `preventStealing`), so every move is reported to the page as a scene position.
+            // The page
             // hit-tests the grid, which is what makes a sweep cross cells without this item ever
             // knowing which card it is over.
             // 编辑模式下指针属于扫选，而本卡片"持有"该手势（见 `preventStealing`），因此每一次移动都以
@@ -478,15 +570,36 @@ Item {
                 card.sweepAt(sweepPoint.x, sweepPoint.y)
                 return
             }
-            if (!pressed || !card.reorderEnabled)
+            if (!pressed)
                 return
             var dx = mouse.x - pressPoint.x
             var dy = mouse.y - pressPoint.y
+            if (externalDragArmed && !card.editMode) {
+                if (!dragging
+                        && Math.abs(dx) + Math.abs(dy) > 10) {
+                    dragging = true
+                    externalDrag = true
+                    // The bridge runs a native `QDrag` here. Its event loop takes the
+                    // gesture over until the drop finishes, which is why nothing below
+                    // in this handler may depend on receiving the release.
+                    // 桥在此运行原生 `QDrag`。它的事件循环接管手势直到放置结束，因此本处理器
+                    // 后面的任何东西都不能依赖"还会收到释放事件"。
+                    card.externalDragRequested(card.stickerId)
+                }
+                return
+            }
+            if (!card.reorderEnabled)
+                return
             if (!dragging) {
                 if (Math.abs(dx) + Math.abs(dy) <= 10)
                     return
                 dragging = true
-                card.dragStarted(card.stickerId)
+                // The visual is an item in the page (`dragGhost`), not a native window: the page owns it
+                // and this card only reports where the pointer is.
+                // 视觉反馈是页面里的一个元素（`dragGhost`），不是原生窗口：页面拥有它，本卡片只报告指针位置。
+                var startPoint = card.scenePoint(mouse.x, mouse.y)
+                card.dragStarted(card.stickerId, startPoint.x, startPoint.y,
+                                 card.previewUrl)
             }
             var point = card.scenePoint(mouse.x, mouse.y)
             card.dragMoved(card.stickerId, point.x, point.y)
@@ -494,17 +607,15 @@ Item {
 
         onReleased: function (mouse) {
             if (dragging) {
-                var point = card.scenePoint(mouse.x, mouse.y)
-                card.dragEnded(card.stickerId, point.x, point.y)
-                // Snap the delegate back to its cell; a successful drop reloads
-                // the model anyway, a failed one must not leave the card
-                // floating.
-                // 把委托弹回其单元格；成功的放置会重载模型，失败的放置也不能让卡片
-                // 悬在半空。
-                if (card.dragTarget) {
-                    card.dragTarget.x = slotOrigin.x
-                    card.dragTarget.y = slotOrigin.y
+                if (!externalDrag) {
+                    var point = card.scenePoint(mouse.x, mouse.y)
+                    card.dragEnded(card.stickerId, point.x, point.y)
                 }
+                // An external drag already delivered its own drop through the native
+                // `QDrag`; treating the release as a click would copy the sticker a
+                // second time and confuse the user about what just happened.
+                // 外部拖拽已经通过原生 `QDrag` 完成了它自己的放置；把释放当作点击会再复制一次
+                // 贴纸，并让用户搞不清刚刚发生了什么。
             } else if (mouse.button === Qt.RightButton) {
                 var point = card.scenePoint(mouse.x, mouse.y)
                 card.contextRequested(card.stickerId, point.x, point.y)
@@ -520,6 +631,8 @@ Item {
                 card.activated(card.stickerId)
             }
             dragging = false
+            externalDrag = false
+            externalDragArmed = false
         }
 
         // Only the hover flag here. The sweep is driven by the page's overlay from the moment

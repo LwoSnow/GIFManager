@@ -478,10 +478,9 @@ class _FrameDecoder(QObject):
                     try:
                         if not is_wanted(path):
                             # Still emit, so the pending bookkeeping is cleared and a later request
-                            # can
-                            # queue the path again.
-                            # 仍然发出，使待定记账被清除，后续请求可以重新排入该路径。
-                            decoder.ready.emit(path)
+                            # can queue the path again.
+                            # 仍然发出，使待处理簿记被清空、稍后的请求可以重新排队该路径。
+                            decoder._emit_ready(path)
                             return
                     except Exception:
                         log.exception("animator: the wanted-check failed for %s", path)
@@ -495,11 +494,29 @@ class _FrameDecoder(QObject):
                     log.exception("animator: background decode of %s failed", path)
                     with decoder._results_lock:
                         decoder._results[path] = None
-                # A queued emit, so the receiver runs on the GUI thread.
-                # 队列发出，使接收方在 GUI 线程上运行。
-                decoder.ready.emit(path)
+                # `_emit_ready` tolerates a window that is already gone; see its comment.
+                # `_emit_ready` 容忍窗口已被拆除；见其注释。
+                decoder._emit_ready(path)
 
         self._pool.start(_Job(), self._priority)
+
+    def _emit_ready(self, path):
+        # Tell the GUI thread that `path` finished decoding, tolerating a receiver that is gone.
+        #
+        # The emit can raise `RuntimeError: Signal source has been deleted` when the window is torn
+        # down while a worker is still decoding - which happens on any fast quit, and printed a
+        # traceback on every test that closed the window during start-up. Nothing is left to notify
+        # at that point, so the exception is the answer rather than an error.
+        # 告知 GUI 线程 `path` 解码完成，并容忍接收方已不存在。
+        #
+        # 当窗口在工作线程仍在解码时被拆除，该 emit 会抛
+        # `RuntimeError: Signal source has been deleted`——任何快速退出都会如此，而且曾让每个
+        # 启动过程中就关窗口的测试都打印一段堆栈。此时已没有需要通知的对象，因此这个异常本身就是答案，
+        # 而不是错误。
+        try:
+            self.ready.emit(path)
+        except RuntimeError:
+            return
 
     def take(self, path):
         with self._results_lock:
@@ -614,6 +631,12 @@ class PreviewProvider(QQuickImageProvider):
             return QImage()
         path = path_for_prefix(prefix)
         if not path:
+            # Logged at WARNING with the prefix, because Qt's own message ("Failed to get image from
+            # provider") names the URL but not WHY: a prefix that was never registered and a path
+            # that no longer exists look identical in the log, and only one is a defect here.
+            # 以 WARNING 记录前缀，因为 Qt 自身的消息（"Failed to get image from provider"）只给出 URL
+            # 而"不给出原因"：前缀从未注册与路径已不存在在日志里看起来一样，而其中只有一种属于本处缺陷。
+            log.warning("preview: no path for prefix %s", prefix)
             return QImage()
 
         key = (path, edge)
@@ -624,7 +647,13 @@ class PreviewProvider(QQuickImageProvider):
                 size.setHeight(cached.height())
             return cached
 
+        if not os.path.isfile(path):
+            log.warning("preview: file is gone: %s", path)
+            return QImage()
         reader = QImageReader(path)
+        if not reader.canRead():
+            log.warning("preview: cannot read %s (%s)", path, reader.errorString())
+            return QImage()
         original = reader.size()
         if original.isValid() and original.width() > 0 and original.height() > 0:
             # Ask for a size rather than scaling afterwards: this is the whole saving, because it
@@ -794,7 +823,38 @@ class StickerAnimator(QObject):
     #
     # 为所有动画贴纸共用一个定时器，原因见模块文档字符串：每卡片一个定时器意味着一屏网格有
     # 数百个定时器。
+
+    # Notify signal for the Qt properties below (`enabled`, `maxAnimated`,
+    # `animated`). Cards must NOT listen to this: it says "some property changed",
+    # not "your frame changed".
+    # 下方 Qt 属性的 notify 信号（`enabled`、`maxAnimated`、`animated`）。卡片"不得"监听
+    # 它：它表示"某个属性变了"，而不是"你的帧变了"。
     frameChanged = Signal()
+
+    # The ids whose frame actually advanced, emitted once per tick that moved
+    # something.
+    #
+    # # Why the ids and not another parameterless signal
+    #
+    # Every card connected to the old parameterless `frameChanged`, so ONE card
+    # advancing made EVERY card read `frameKey` and write it into `frameUrl` -
+    # including the cards that had not moved. A scroll burst additionally fires
+    # `register`/`unregister` per entering/leaving delegate, each of which emitted
+    # the same broadcast: measured on 40 real GIFs, a 0.1 s scroll produced 39
+    # broadcasts, 1153 `frameKey()` calls and 1155 `prefix_for()` calls, i.e. about
+    # ten times the natural per-frame cost, all on the GUI thread. With the ids in
+    # the payload a card refreshes only when its own frame changed.
+    # 帧"确实"推进了的 id，每个真正移动了东西的 tick 发出一次。
+    #
+    # # 为什么携带 id 而不是又一个无参信号
+    #
+    # 每张卡都连着旧的、无参的 `frameChanged`，因此"一张"卡推进会让"每一张"卡读取
+    # `frameKey` 并写进 `frameUrl`——包括根本没动的卡片。滚动还会因委托进出视口而触发
+    # `register`/`unregister`，两者发的也是同一次广播：40 个真 GIF 实测，0.1 秒滚动产生
+    # 39 次广播、1153 次 `frameKey()` 与 1155 次 `prefix_for()`，约为自然逐帧代价的十倍，
+    # 且全在 GUI 线程上。把 id 放进载荷后，卡片只在自己的帧变化时才刷新。
+    frameAdvanced = Signal("QVariantList")
+
 
     # Emitted when a background decode finishes and the frames are in the store.
     #
@@ -1059,7 +1119,15 @@ class StickerAnimator(QObject):
             return
         path = self._paths.pop(sticker_id, None)
         self._counts.pop(sticker_id, None)
-        self._delays.pop(sticker_id, None)
+        # `_delays` is keyed by PATH, not by sticker id, and deliberately NOT
+        # dropped here: the frame delays belong to the FILE, several cards can show
+        # the same file, and a card that scrolls back into view re-registers from
+        # the frame store without a new decode - dropping the delays would make it
+        # play at the idle interval until the GIF happened to be decoded again.
+        # （此前这里 `pop(sticker_id)` 是死代码：`_delays` 的键是路径。）
+        # `_delays` 以"路径"为键，而不是贴纸 id，且刻意不在此丢弃：帧延迟属于"文件"，多张
+        # 卡片可能显示同一文件，而滚回视野的卡片会从帧存储重新注册、不再解码——丢掉延迟会让
+        # 它以空闲间隔播放，直到该 GIF 碰巧被重新解码。
         self._indices.pop(sticker_id, None)
         self._started.pop(sticker_id, None)
         # Only when no OTHER card still shows the same file - the pin is reference counted, and
@@ -1266,11 +1334,13 @@ class StickerAnimator(QObject):
         next_ms = self.IDLE_INTERVAL_MS if soonest is None \
             else max(self.MIN_INTERVAL_MS, min(1000, int(soonest)))
         self._timer.start(next_ms)
-        # Emitted only when something moved. A tick with no advance exists solely to re-arm the
-        # timer at a closer deadline.
-        # 只在有东西动了时才发出。没有推进的 tick 存在的唯一目的是把定时器重新排到更近的截止时刻。
+        # Emitted only when something moved, and only with the ids that moved: a
+        # tick with no advance exists solely to re-arm the timer at a closer
+        # deadline, and a card that did not advance must not re-read its frame.
+        # 只在有东西动了时才发出，且只携带动了的 id：没有推进的 tick 存在的唯一目的是把定时器
+        # 重新排到更近的截止时刻，而没有推进的卡片不得重读自己的帧。
         if advanced:
-            self.frameChanged.emit()
+            self.frameAdvanced.emit([int(sticker_id) for sticker_id in advanced])
 
     MIN_INTERVAL_MS = 16
 

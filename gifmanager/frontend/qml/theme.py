@@ -306,6 +306,21 @@ SHADCN_METRICS = {
     # small enough that a row of buttons does not visibly wobble.
     # 按压时控件缩小的幅度。0.97 是 Kowalski 建议的值——可感知，且小到一排按钮不会明显抖动。
     "uiPressScale": 0.97,
+    # Wheel scrolling is interpolated over this long rather than applied in one frame.
+    #
+    # It is SHORTER than `uiAnimationMs` on purpose: a wheel event is not a discrete transition,
+    # it is an
+    # impulse, and consecutive notches restart the animation from wherever the content is. 140
+    # ms is long
+    # enough that a notch reads as gliding instead of teleporting, and short enough that a fast
+    # wheel
+    # still tracks the hand instead of queueing up travel after the user has stopped.
+    # 滚轮滚动在这段时间内插值完成，而不是一帧内跳完。
+    #
+    # 它刻意"短于" `uiAnimationMs`：滚轮事件不是一次离散的状态转换，而是一个冲量，且连续几格会从内容
+    # 当前位置重启动画。140 毫秒长到让一格读作"滑行"而不是"瞬移"，又短到快速滚动时仍跟手、不会在用户
+    # 停下之后还继续排队走完行程。
+    "uiWheelScrollMs": 140,
     "uiPaddingX": 10,
     # Dialog geometry. `uiDialogPadding` is the inset on every side, so the title, the content and
     # the footer share one straight text edge; `uiDialogWidth` is the default before a caller

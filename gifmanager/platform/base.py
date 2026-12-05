@@ -178,6 +178,19 @@ class InputBackend:
         # 标识属于本进程时为 True（使焦点跟踪器忽略自己的对话框）。
         return False
 
+    def focused_control_is_password(self):
+        # True when the control that would receive a paste looks like a password
+        # field. Used to refuse auto-paste: typing the previous clipboard contents
+        # into a password box is both useless and a leak.
+        #
+        # The base answer is False because only some platforms can inspect another
+        # process's focused control at all.
+        # 将要接收粘贴的控件看起来是密码框时为 True。用于拒绝自动粘贴：把剪贴板里的旧内容
+        # 敲进密码框既无用又是泄露。
+        #
+        # 基类返回 False，因为只有部分平台能检查"另一个进程"的焦点控件。
+        return False
+
 
 class GpuPreferenceBackend:
     # Per-application GPU preference, where the OS exposes one.
@@ -261,6 +274,24 @@ class WindowBackend:
         # Hide a window from the taskbar (tray-only mode) /
         # 把窗口从任务栏隐藏（仅托盘模式）
         return False
+
+
+# The ONLY commands the single-instance channel accepts.
+#
+# The channel is reachable by anything that can launch the application, which on Linux includes any
+# process that can write to the session's abstract socket and on Windows any local process that
+# can write
+# into the per-user temp directory. So the transport carries a CLOSED vocabulary rather than a
+# free-form
+# string: a caller that sends `rm -rf /` (or anything else) is refused, and a typo in a
+# compositor binding
+# cannot silently do something else.
+# 单实例通道"只"接受这些命令。
+#
+# 该通道对任何能启动本应用的进程都是可达的——在 Linux 上包括任何能写会话抽象套接字的进程，在 Windows 上
+# 包括任何能写用户临时目录的本地进程。因此这条链路携带的是"封闭词汇表"而不是任意字符串：发 `rm -rf /`
+# （或别的什么）的调用者会被拒绝，而合成器绑定里的笔误也不会悄悄做成别的事。
+SINGLE_INSTANCE_COMMANDS = ("toggle", "show", "hide", "quit")
 
 
 class SingleInstanceBackend:

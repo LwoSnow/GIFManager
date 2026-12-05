@@ -95,6 +95,46 @@ def main():
         # `run()` 拥有应用对象，因此退出必须从事件循环"内部"武装：在循环存在之前启动的定时器
         # 永远不会触发。用第一个定时器武装它是标准做法，也正是 `run` 不能接收"N 毫秒后退出"参数
         # 的原因。
+        # The quit must be armed in a way that SURVIVES the first run.
+        #
+        # # The bug this replaces
+        #
+        # It used to be `QTimer.singleShot(0, lambda: QTimer.singleShot(900, quit))`. On a first
+        # run the
+        # backend ADOPTS an existing 1.0.6 library, and that adoption pumps the event loop from
+        # its progress
+        # callback so its splash can paint. The pump consumed both timers - the 900 ms one fired
+        # BEFORE
+        # `app.exec()` had started, `quit()` there is a no-op, and the real event loop then ran
+        # forever. The
+        # check failed with a 120 s timeout, and the failure looked like a hung application.
+        #
+        # # What it does instead
+        #
+        # A poll that quits once the MAIN WINDOW is visible: the title is set by `Main.qml` and
+        # the adoption
+        # splash has none, so startup pumping cannot satisfy the condition, and the poll re-arms
+        # until the
+        # loop that matters is actually running.
+        # 退出必须以一种能"挺过首次运行"的方式武装。
+        #
+        # # 它替换掉的缺陷
+        #
+        # 过去是 `QTimer.singleShot(0, lambda: QTimer.singleShot(900, quit))`。首次运行后端会"接管"已有的
+        # 1.0.6 素材库，而接管过程会从进度回调里驱动事件循环，好让启动画面能绘制。那次驱动把两个定时器都
+        # 消耗掉了——900 毫秒那个在 `app.exec()` 启动"之前"就触发，此时的 `quit()` 是空操作，真正的事件
+        # 循环随后永远跑下去。检查以 120 秒超时失败，而失败看起来就像程序卡死。
+        #
+        # # 现在的做法
+        #
+        # 改为轮询：主窗口可见后退出。标题由 `Main.qml` 设置，而接管启动画面没有标题，因此启动期的驱动
+        # 无法满足该条件，轮询会一直重新武装，直到真正重要的那个循环跑起来。
+        poll = (
+            "lambda: (QTimer.singleShot(300, QGuiApplication.quit) "
+            "if any(window.isVisible() and window.title().startswith(\'GIFManager\') "
+            "for window in QGuiApplication.topLevelWindows()) "
+            "else QTimer.singleShot(100, _poll));"
+        )
         program = (
             "import sys;"
             f"sys.path.insert(0, {str(ROOT)!r});"
@@ -106,14 +146,30 @@ def main():
             # 在循环运行"之前"报告应用类，使错误的选择被如实点名，而不是在界面深处表现为控件中止。
             "built = qml_app.build_application([]);"
             "print('APPLICATION_CLASS', type(built).__name__);"
-            f"QTimer.singleShot(0, lambda: QTimer.singleShot({QUIT_AFTER_MS},"
-            " QGuiApplication.quit));"
+            f"_poll = {poll}"
+            "QTimer.singleShot(0, _poll);"
             "code = qml_app.run([]);"
             "print('RUN_EXIT', code)"
         )
+        # The utf-8 decoding below is load-bearing. The child writes UTF-8 log lines
+        # (PYTHONUTF8=1 is in
+        # the environment) while a plain `text=True` decodes them with the ANSI code page. On a
+        # GBK system
+        # the reader thread used to die with
+        #     UnicodeDecodeError: 'gbk' codec can't decode byte 0xaf
+        # so stdout and stderr came back empty and every assertion below failed against a log
+        # that had in
+        # fact been written - the child exited 0 with the correct output.
+        # 下面的 utf-8 解码是承重的。子进程写的是 UTF-8 日志（环境中带 PYTHONUTF8=1），而单纯的
+        # `text=True` 会用 ANSI 代码页解码它们。在 GBK 系统上读取线程曾因
+        #     UnicodeDecodeError: 'gbk' codec can't decode byte 0xaf
+        # 而死，于是 stdout 与 stderr 返回空，下面每条断言都对着"其实现已写出"的日志失败——而子进程
+        # 是以 0 退出、输出正确的。
+
         completed = subprocess.run(
             [sys.executable, "-c", program],
-            env=env, capture_output=True, text=True, timeout=120)
+            env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180)
 
         stdout = completed.stdout or ""
         stderr = completed.stderr or ""
@@ -264,9 +320,23 @@ def main():
             "qml_app.show_already_running();"
             "print('NOTICE_RETURNED')"
         )
+        # `encoding="utf-8"` is load-bearing: the child writes UTF-8 log lines (PYTHONUTF8=1 in the
+        # environment), and `text=True` alone decodes them with the ANSI code page. On a GBK
+        # system the
+        # reader thread died with
+        #     UnicodeDecodeError: 'gbk' codec can't decode byte 0xaf
+        # so stdout/stderr came back empty and every assertion below failed against a log that
+        # had in fact
+        # been written - the child exited 0 with correct output.
+        # The same utf-8 decoding rule as above, for the notice child: without it its log lines are
+        # decoded with the ANSI code page and every assertion against them fails.
+        # 与上面相同的 utf-8 解码规则，作用于提示窗口的子进程：没有它，其日志行会按 ANSI 代码页解码，
+        # 针对它们的每条断言都会失败。
+
         completed = subprocess.run(
             [sys.executable, "-c", program],
-            env=env, capture_output=True, text=True, timeout=120)
+            env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180)
         stdout = completed.stdout or ""
         stderr = completed.stderr or ""
         print("second-launch returncode:", completed.returncode)

@@ -33,6 +33,7 @@ from PySide6.QtCore import (
     Slot,
 )
 
+from gifmanager.core import gpu as gpu_policy
 from gifmanager.core import settings as schema
 
 log = logging.getLogger("GIFManager")
@@ -47,6 +48,12 @@ KIND_CHOICE = "choice"
 KIND_TEXT = "text"
 KIND_HOTKEY = "hotkey"
 KIND_FILE = "file"
+# Read-only information and an action button. The GPU section needs both: the
+# detected adapters are text, and re-detecting them is a command, not a value.
+# 只读信息与动作按钮。显卡一段两者都需要：检测到的适配器是文字，而重新检测是一条命令、
+# 不是一个值。
+KIND_INFO = "info"
+KIND_ACTION = "action"
 
 PERCENT_SCALE = 100.0
 
@@ -114,6 +121,14 @@ CATEGORIES = (
             SettingRow("hover_preview_enabled", KIND_BOOL,
                        "hover_preview_enable"),
             SettingRow("hover_zoom", KIND_PERCENT, "hover_zoom"),
+        )),
+        # Scrolling sits beside the card size because both answer "how much does one wheel notch
+        # do",
+        # and a user who finds the grid too coarse reaches for either.
+        # 滚动放在卡片尺寸旁边，因为两者都在回答"一格滚轮做多少事"，而觉得网格太粗糙的用户会先想到
+        # 其中之一。
+        SettingsGroup("scroll_group", (
+            SettingRow("scroll_sensitivity", KIND_PERCENT, "scroll_sensitivity"),
         )),
         SettingsGroup("other_group", (
             SettingRow("remember_group", KIND_BOOL, "remember_group"),
@@ -186,9 +201,18 @@ CATEGORIES = (
                 _choice(2, "gpu_pref_high"),
                 _choice(1, "gpu_pref_power")),
                 capability=schema.CAPABILITY_GPU_PREFERENCE),
-            SettingRow("gpu_viewport", KIND_BOOL, "gpu_viewport_enable",
-                       hint_key="gpu_viewport_hint", restart=True,
-                       capability=schema.CAPABILITY_GPU_VIEWPORT),
+            SettingRow("gpu_adapters", KIND_INFO, "gpu_adapters_label",
+                       hint_key="gpu_detect_hint",
+                       capability=schema.CAPABILITY_GPU_PREFERENCE),
+            SettingRow("gpu_usage", KIND_INFO, "gpu_usage_label",
+                       hint_key="gpu_detect_hint",
+                       capability=schema.CAPABILITY_GPU_PREFERENCE),
+            SettingRow("gpu_target", KIND_INFO, "gpu_target_label",
+                       hint_key="gpu_target_hint",
+                       capability=schema.CAPABILITY_GPU_PREFERENCE),
+            SettingRow("gpu_detect", KIND_ACTION, "gpu_detect",
+                       hint_key="gpu_detect_hint",
+                       capability=schema.CAPABILITY_GPU_PREFERENCE),
         )),
     )),
 )
@@ -200,6 +224,12 @@ HIDDEN_FIELDS = {
     "window_geometry": "front-end session state",
     "last_group_name": "front-end session state",
     "gpu_adapters": "cached probe result",
+    # The experimental OpenGL viewport has no Qt Quick implementation: the QML
+    # scene always renders through the GPU scene graph, so swapping a viewport
+    # would be meaningless. A switch that changes nothing is worse than no switch.
+    # 实验性的 OpenGL 视口在 Qt Quick 下没有实现：QML 场景本就经 GPU 场景图渲染，
+    # 因此替换视口没有意义。一个什么都不改变的开关比没有开关更糟。
+    "gpu_viewport": "not applicable to the Qt Quick scene graph",
 }
 
 # Fallback numeric bounds when a row does not declare its own, so a control never
@@ -213,22 +243,45 @@ DEFAULT_BOUNDS = {
     "gif_render_count": (0, schema.GIF_RENDER_COUNT_MAX),
     "card_scale": (schema.CARD_SCALE_MIN, schema.CARD_SCALE_MAX),
     "hover_zoom": (schema.HOVER_ZOOM_MIN, schema.HOVER_ZOOM_MAX),
+    "scroll_sensitivity": (schema.SCROLL_SENSITIVITY_MIN, schema.SCROLL_SENSITIVITY_MAX),
 }
 
 # Rows that are editable only while another setting is in a particular state, so a
 # dependent control cannot be edited while its master is off.
 #
-# Imported from the Qt Widgets page rather than declared again: a rule with two
-# copies is a rule that will disagree with itself, and the two front-ends describe
-# the same schema.
+# Declared here because the Widgets settings page that used to own this table is
+# gone: the QML settings page is the only front-end left, so the single copy lives
+# with the only consumer.
 # 仅在另一项设置处于特定状态时可编辑的行，使主开关关闭时依赖它的控件无法被编辑。
 #
-# 从 Qt Widgets 页面导入而非再次声明：有两份副本的规则迟早会自相矛盾，而两个前端描述的
-# 是同一份 schema。
-from gifmanager.frontend.qt.views.settings import (  # noqa: E402
-    DEPENDENT_ON,
-    dependent_enabled,
-)
+# 声明在此，因为过去拥有该表的 Widgets 设置页已删除：QML 设置页是剩下的唯一前端，
+# 因此唯一的副本与唯一的消费者放在一起。
+DEPENDENT_ON = {
+    "gif_render_count": "gif_render_mode",
+    "ffmpeg_path": "ffmpeg_enabled",
+    "gpu_pref": "gpu_accel",
+    "gpu_viewport": "gpu_accel",
+    "hover_zoom": "hover_preview_enabled",
+}
+
+# The value the master must hold for the dependent row to be editable. A master
+# that is a choice needs a specific value; a master that is a switch needs `True`.
+# 主设置必须持有的取值，依赖行才可编辑。主设置是选择项时需要特定取值；是开关时需要
+# `True`。
+DEPENDENT_VALUE = {
+    "gif_render_count": "manual",
+}
+
+
+def dependent_enabled(field, settings):
+    # True when a dependent row's master allows editing it /
+    # 依赖行的主设置允许编辑它时为 True
+    master = DEPENDENT_ON.get(field)
+    if master is None:
+        return True
+    value = getattr(settings, master, None)
+    expected = DEPENDENT_VALUE.get(field, True)
+    return value == expected
 
 
 def rows_of(category_id):
@@ -430,6 +483,12 @@ class SettingsRowModel(QAbstractListModel):
         return None
 
     def _display_value(self, row):
+        if row.kind == KIND_INFO:
+            return self._info_text(row.field)
+        if row.kind == KIND_ACTION:
+            # The label already names the action; the button gets its own verb.
+            # 标签已经点名动作；按钮用它自己的动词。
+            return ""
         raw = self._current_values().get(row.field)
         if row.kind == KIND_PERCENT:
             # Stored as a factor, edited as a percentage. Converting here rather
@@ -441,10 +500,128 @@ class SettingsRowModel(QAbstractListModel):
             return round(float(raw) * PERCENT_SCALE)
         return raw
 
+    def _installed_adapters(self):
+        # Cached inside the backend; the first call reads the registry (microseconds).
+        # Returns [] on platforms without the concept, which is what the info row
+        # reports as "nothing detected".
+        # 缓存在后端内部；首次调用读注册表（微秒级）。在没有该概念的平台返回 []，信息行
+        # 据此显示"未检测到"。
+        try:
+            return [str(name) for name in
+                    self._adapter.backend.gpu_adapters().get("installed", [])]
+        except Exception:
+            log.exception("settings: GPU adapter list unavailable")
+            return []
+
+    def _info_text(self, field):
+        # One read-only line per GPU fact. `gpu_usage` shows the LUIDs of the adapters
+        # THIS process has used, which is the only way to tell whether the preference
+        # switch actually routed anything - an empty list is a real answer, not a
+        # failure, and says exactly that.
+        # 每个 GPU 事实一行只读文本。`gpu_usage` 显示"本进程"用过的适配器 LUID，这是判断
+        # 偏好开关是否真的路由了工作的唯一办法——空列表是真实答案而非失败，文案也这么说。
+        backend = self._adapter.backend
+        # A platform without a per-app GPU preference (Linux, macOS) has no
+        # meaningful adapter target. Say so once instead of showing a
+        # Windows-specific "unknown executable" line in a disabled row.
+        # 没有按应用显卡偏好的平台（Linux、macOS）没有有意义的适配器目标。直接说明，
+        # 而不是在禁用的行里显示 Windows 专有的"未知可执行文件"。
+        if field in ("gpu_adapters", "gpu_usage", "gpu_target"):
+            if not self._capabilities.get(
+                    schema.CAPABILITY_GPU_PREFERENCE, True):
+                return self._adapter.tr("gpu_unsupported")
+        if field == "gpu_adapters":
+            names = self._installed_adapters()
+            if not names:
+                return self._adapter.tr("gpu_adapters_none")
+            return " / ".join(names)
+        if field == "gpu_usage":
+            try:
+                probed = bool(backend.gpu_probed())
+                luids = [str(item) for item in
+                         backend.gpu_adapters().get("process", [])]
+            except Exception:
+                log.exception("settings: GPU usage unavailable")
+                probed = False
+                luids = []
+            if not probed:
+                return self._adapter.tr("gpu_usage_unknown")
+            if not luids:
+                return self._adapter.tr("gpu_usage_none")
+            return self._adapter.tr("gpu_usage_active", luids=" / ".join(luids))
+        if field == "gpu_target":
+            try:
+                target = backend.gpu_preference_target()
+            except Exception:
+                log.exception("settings: GPU target unavailable")
+                target = {"executable": "", "stored": None}
+            stored = target.get("stored")
+            if stored is None:
+                state = self._adapter.tr("gpu_stored_none")
+            else:
+                key = {0: "gpu_pref_system", 1: "gpu_pref_power",
+                       2: "gpu_pref_high"}.get(int(stored), "gpu_pref_system")
+                state = self._adapter.tr(key)
+            path = str(target.get("executable") or "")
+            if not path:
+                path = self._adapter.tr("gpu_target_unknown")
+            return self._adapter.tr("gpu_pref_target", exe=path, state=state)
+        return ""
+
+    @Slot()
+    def refreshGpu(self):
+        # Rebuild after a background probe. A FULL reload rather than a dataChanged:
+        # the gpu_pref combo's choices may change, and the delegate assigns
+        # `controlChoices` in `Loader.onLoaded`, which only runs when the row is
+        # re-created.
+        # 后台探测后重建。用整体重载而非 dataChanged：gpu_pref 的选项可能变化，而委托在
+        # `Loader.onLoaded` 里赋值 `controlChoices`，那只在行被重建时运行。
+        self.reload()
+
     def _choices(self, row):
         # (label, stored value) pairs, because QML's ComboBox binds its text and
         # its `currentValue` separately.
         # (标签, 存储值) 对，因为 QML 的 ComboBox 分别绑定其文本与 `currentValue`。
+        if row.field == "gpu_pref":
+            # Name the detected adapters, like 1.0.6: Windows only has two classes, so
+            # two adapters of the same class collapse into one entry (the first name
+            # wins). The two generic class labels are always appended when detection
+            # did not cover them, so a failed probe can never strand a user with only
+            # "system default" to choose from.
+            # 像 1.0.6 一样列出检测到的显卡名：Windows 只有两个类别，因此同类别的两块卡合并
+            # 为一项（先出现的名字胜出）。两个通用类别标签在检测未覆盖时总会补上，使探测
+            # 失败的用户不会只剩下"系统默认"可选。
+            entries = [{"label": self._adapter.tr("gpu_pref_system"), "value": 0}]
+            classes = set()
+            unknown = []
+            for name in self._installed_adapters():
+                mapped = gpu_policy.classify_adapter(name)
+                if mapped is None:
+                    unknown.append(name)
+                    continue
+                if int(mapped) in classes:
+                    continue
+                classes.add(int(mapped))
+                entries.append({"label": name, "value": int(mapped)})
+            if gpu_policy.PREF_HIGH not in classes:
+                entries.append({"label": self._adapter.tr("gpu_pref_high"),
+                                "value": int(gpu_policy.PREF_HIGH)})
+            if gpu_policy.PREF_POWER not in classes:
+                entries.append({"label": self._adapter.tr("gpu_pref_power"),
+                                "value": int(gpu_policy.PREF_POWER)})
+            for name in unknown:
+                # Listed but not selectable, exactly like 1.0.6: Windows only has the
+                # two classes, so an adapter nobody can classify cannot be requested
+                # by name - but hiding it made the user see the card in "detected"
+                # and wonder why it was missing from the list.
+                # 列出但不可选，正如 1.0.6：Windows 只有两个类别，因此无法归类的显卡不能按名
+                # 请求——但把它藏起来会让用户在"检测到"里看到它，却奇怪它为何不在列表里。
+                entries.append({
+                    "label": self._adapter.tr("gpu_adapter_unmapped", name=name),
+                    "value": 0,
+                    "disabled": True,
+                })
+            return entries
         if row.field == "language":
             # The language list is dynamic (whatever the language manager
             # ships), and a language's name is conventionally shown in its OWN
@@ -541,8 +718,8 @@ class SettingsRowModel(QAbstractListModel):
         self._revision += 1
         self.valueEdited.emit(field, value)
 
-    @Slot()
-    def commitValue(self, field, value):
+    @Slot(str, "QVariant")
+    def commitValue(self, field, value, persist=True):
         # Write ONE field and apply it immediately, without touching other drafts.
         #
         # # Why `setValue` alone is not enough
@@ -561,6 +738,10 @@ class SettingsRowModel(QAbstractListModel):
         # wheel scroll over the library would silently apply them. So the other drafts are saved,
         # this one field is coerced and committed on its own, and the rest are put back.
         #
+        # `persist=False` applies the value in memory only. The Ctrl+wheel gesture uses it and
+        # persists once when the gesture ends: a settings write is a full read-merge-fsync-replace
+        # of the JSON file (measured 7.4 ms), and one wheel notch per call meant a fast zoom paid
+        # that on the GUI thread for every step.
         # 写入"一个"字段并立即应用，不触碰其他草稿。
         #
         # # 为什么只用 `setValue` 不够
@@ -573,25 +754,42 @@ class SettingsRowModel(QAbstractListModel):
         #
         # 因为那会提交"所有"草稿，包括打开的设置窗口里未保存的编辑——在素材库上滚一下滚轮就会静默
         # 应用它们。因此这里先保存其他草稿，只对这一个字段做强制转换并提交，然后把其余放回。
+        #
+        # `persist=False` 只在内存中应用该值。Ctrl+滚轮手势使用它，并在手势结束时持久化一次：一次
+        # 设置写入是对 JSON 文件的完整"读取-合并-fsync-替换"（实测 7.4 毫秒），而每一格滚轮调用一次
+        # 意味着快速缩放会在 GUI 线程上为每一步都付这项代价。
         saved = dict(self._pending)
         self._pending = {}
         self.setValue(field, value)
-        self.applyPending()
+        self.applyPending(persist=persist)
         self._pending = saved
         self._effective = schema.from_mapping(self._current_values())
         self._revision += 1
 
-    def applyPending(self):
+    def applyPending(self, persist=True):
         # Commit every pending edit to the store in ONE pass, so the backend sees
         # a single settings change (and fires one notification) for 确认/应用.
+        #
+        # The mapping is merged over the CURRENTLY APPLIED settings, not over the
+        # snapshot taken by `load()`. Merging over the snapshot wrote every field
+        # back as it had been when the window opened, so a value changed elsewhere
+        # in the meantime (the remembered group, for instance) was silently
+        # reverted by the next 应用 - measured: switching groups while the settings
+        # window was open, then pressing 应用 for an unrelated field, rolled
+        # `last_group_name` back to the old group.
         # 把所有待定编辑一次提交到存储，使后端对"确认/应用"只见一次设置变更（一次通知）。
+        #
+        # 映射合并到"当前已应用"的设置之上，而不是 `load()` 拍下的快照之上。合并到快照会把每个
+        # 字段按窗口打开时的状态写回，因此这期间在别处改过的值（例如记住的分组）会被下一次
+        # "应用"静默回滚——实测：设置窗口开着时切换分组，再为另一个字段按"应用"，
+        # `last_group_name` 会退回旧分组。
         if not self._pending:
             return
-        mapping = dict(self._values)
+        mapping = schema.to_mapping(self._adapter.settings)
         mapping.update(self._pending)
         updated = schema.from_mapping(mapping)
         self._pending = {}
-        self._adapter.apply_settings(updated)
+        self._adapter.apply_settings(updated, persist=persist)
         self._values = schema.to_mapping(self._adapter.settings)
         self._effective = schema.from_mapping(dict(self._values))
         self._revision += 1
@@ -654,10 +852,12 @@ __all__ = [
     "DEFAULT_BOUNDS",
     "DEPENDENT_ON",
     "HIDDEN_FIELDS",
+    "KIND_ACTION",
     "KIND_BOOL",
     "KIND_CHOICE",
     "KIND_FILE",
     "KIND_HOTKEY",
+    "KIND_INFO",
     "KIND_INT",
     "KIND_PERCENT",
     "KIND_TEXT",

@@ -285,6 +285,16 @@ class TrayService(QObject):
     toggleRequested = Signal()
     copyRequested = Signal()
     settingsRequested = Signal()
+    # "Check for updates" from the tray menu. The window is often hidden when the
+    # user wonders about a new release, so the tray is where the entry has to live.
+    # 托盘菜单里的"检查更新"。用户在想到新版本时窗口通常是隐藏的，因此入口必须在托盘里。
+    updateRequested = Signal()
+    # "Convert the whole library to GIF" from the tray menu. Same reason as the
+    # update entry: the window is often hidden, and this is a maintenance action
+    # rather than something tied to the visible group.
+    # 托盘菜单里的"全库转 GIF"。理由与更新入口相同：窗口通常隐藏，而这是维护动作、
+    # 不绑定到当前可见分组。
+    convertRequested = Signal()
     quitRequested = Signal()
     # The trigger reason, for diagnostics / 触发原因，用于诊断
     activated = Signal(str)
@@ -342,10 +352,33 @@ class TrayService(QObject):
         self._action_settings.triggered.connect(self.settingsRequested)
         menu.addAction(self._action_settings)
 
+        self._action_update = QAction(self._t("update_check"), menu)
+        self._action_update.triggered.connect(self.updateRequested)
+        menu.addAction(self._action_update)
+
+        self._action_convert = QAction(self._t("convert_library"), menu)
+        self._action_convert.triggered.connect(self.convertRequested)
+        menu.addAction(self._action_convert)
+
         menu.addSeparator()
 
         self._action_quit = QAction(self._t("quit"), menu)
-        self._action_quit.setShortcut(QKeySequence.StandardKey.Quit)
+        # An EXPLICIT sequence, not `StandardKey.Quit`.
+        #
+        # On Windows that standard key has no real binding: Qt resolves it to a NAMED sequence whose
+        # display text is "Exit", and with Qt's Chinese catalogue installed that renders as the
+        # Chinese word for "exit". The tray menu therefore showed
+        #     退出      退出
+        # i.e. the label with a duplicate of itself on the right. "Ctrl+Q" is also what Main.qml
+        # actually binds, so the menu now tells the truth instead of repeating the label.
+        # 用"显式"序列而不是 `StandardKey.Quit`。
+        #
+        # 在 Windows 上该标准键没有真实绑定：Qt 会把它解析成一个"具名"序列，其显示文本是 "Exit"，
+        # 而在装了 Qt 中文目录时它渲染为"退出"。托盘菜单因此显示
+        #     退出      退出
+        # 也就是标签右边重复了一遍自己。"Ctrl+Q"也正好是 Main.qml 实际绑定的键，因此菜单现在说的是
+        # 实话，而不是重复标签。
+        self._action_quit.setShortcut(QKeySequence("Ctrl+Q"))
         self._action_quit.triggered.connect(self.quitRequested)
         menu.addAction(self._action_quit)
 
@@ -356,6 +389,10 @@ class TrayService(QObject):
         # 在 Windows 上左键点击图标是"把窗口给我"的手势，在 macOS 上是空操作，因此把原因
         # 一并传出。
         tray.activated.connect(self._on_activated)
+        # A click on a balloon opens the update dialog: the balloon text promises it,
+        # and a notification that promises an action must perform it.
+        # 点击气泡会打开更新对话框：气泡文案这样承诺，而承诺了动作的通知必须执行它。
+        tray.messageClicked.connect(self.updateRequested)
         tray.show()
 
         self._tray = tray
@@ -502,6 +539,8 @@ class TrayService(QObject):
         for attribute, key in (("_action_show", "toggle_window"),
                                ("_action_copy", "copy"),
                                ("_action_settings", "settings"),
+                               ("_action_update", "update_check"),
+                               ("_action_convert", "convert_library"),
                                ("_action_quit", "quit")):
             action = getattr(self, attribute, None)
             if action is None:
@@ -540,6 +579,15 @@ class HotkeyService(QObject):
         self._registered = False
         self._reason = ""
         self._binding = None
+        # The binding that is actually registered right now. Kept so a rejected
+        # change can put it back: unregistering before trying the new combination
+        # (which is necessary on some backends) would otherwise cost the user the
+        # working shortcut for the rest of the session, and the failing value is
+        # already persisted by the time we hear about it.
+        # 当前"真正"注册着的绑定。保留它是为了让被拒绝的改动可以把它放回去：在某些后端上
+        # 必须先注销再尝试新组合，否则本次会话余下的时间用户都会失去那个能用的快捷键，而
+        # 失败的值在传到我们这里时已经被持久化了。
+        self._applied = None
         self._available = self._probe()
         if self._available:
             self.reload()
@@ -638,9 +686,11 @@ class HotkeyService(QObject):
         #
         # 先注销是刻意的：在 Windows 上覆盖一个仍然生效的组合会以"已注册"失败，因此没有这一步
         # 用户就永远无法"更改"热键——只能设置一次。
+        previous = self._applied
         self.unregister()
         if not self._available:
             self._reason = "this system does not support global hotkeys"
+            self._restore(previous)
             self.changed.emit()
             return False
 
@@ -648,6 +698,7 @@ class HotkeyService(QObject):
         self._binding = binding
         if binding is None or not getattr(binding, "key", ""):
             self._reason = "no hotkey is configured"
+            self._applied = None
             self.changed.emit()
             return False
 
@@ -657,6 +708,7 @@ class HotkeyService(QObject):
             log.warning("hotkey: registration of %s failed: %s", binding, exc)
             self._registered = False
             self._reason = str(exc)
+            self._restore(previous)
             self.changed.emit()
             return False
 
@@ -680,14 +732,49 @@ class HotkeyService(QObject):
         # 无法编组门户参数，读起来都一样。Wayland 后端正是把真实消息存进 `last_error` 以便显示，
         # 而在 Arch + niri 上，那条消息才告诉用户 Python 绑定无法构造 `a(sa{sv})`——一个重试多少次
         # 都不会改变的事实。
-        self._reason = ("" if self._registered
-                        else self._refusal_reason())
-        self.changed.emit()
-        if self._registered:
-            log.info("hotkey: registered %s", self.sequence)
-        else:
+        if not self._registered:
+            self._reason = self._refusal_reason()
+            self._restore(previous)
+            self.changed.emit()
             log.warning("hotkey: not registered (%s)", self._reason)
-        return self._registered
+            return False
+
+        self._reason = ""
+        self._applied = binding
+        self.changed.emit()
+        log.info("hotkey: registered %s", self.sequence)
+        return True
+
+    def _restore(self, binding):
+        # Re-register the binding that worked before a rejected change, so "the new
+        # combination is taken" never means "and now you have no shortcut at all".
+        # 在改动被拒绝后重新注册此前可用的绑定，使"新组合已被占用"绝不意味着"现在你一个快捷键
+        # 都没有了"。
+        if binding is None or not getattr(binding, "key", ""):
+            return
+        try:
+            token = self._hotkeys().register(0, binding, self._on_pressed)
+        except Exception:
+            log.exception("hotkey: restoring the previous binding failed")
+            return
+        if token is not None:
+            self._registered = True
+            self._binding = binding
+            self._applied = binding
+            log.info("hotkey: kept the previous binding %s", binding.describe())
+
+    def appliedStorage(self):
+        # The stored form of the binding that is actually registered, or {} when none
+        # is. Used by the bridge to roll a rejected value out of the settings file.
+        # 实际注册着的绑定的"存储形态"，没有时返回 {}。桥用它把被拒绝的值回滚出设置文件。
+        binding = self._applied
+        if binding is None:
+            return {}
+        try:
+            return dict(binding.to_storage())
+        except Exception:
+            log.exception("hotkey: cannot serialise the applied binding")
+            return {}
 
     def _refusal_reason(self):
         # The backend's explanation when it has one, else the generic sentence.

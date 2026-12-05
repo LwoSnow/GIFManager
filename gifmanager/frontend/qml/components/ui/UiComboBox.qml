@@ -34,15 +34,41 @@ ComboBox {
     opacity: control.enabled ? 1.0 : 0.5
     hoverEnabled: true
 
-    // Press feedback on the trigger, like a button.
-    // 触发器上的按压反馈，与按钮一致。
-    scale: control.pressed && control.enabled ? control.metrics.uiPressScale : 1.0
-    Behavior on scale {
-        NumberAnimation {
-            duration: control.metrics.uiPressMs
-            easing.type: Easing.OutCubic
-        }
-    }
+    // Press feedback: the SHELL scales, never the control itself.
+    //
+    // # The bug this replaced
+    //
+    // The scale animation used to sit on this root item:
+    //
+    //     scale: control.pressed && control.enabled ? control.metrics.uiPressScale : 1.0
+    //     Behavior on scale { ... }
+    //
+    // A `Popup` declared inside a control is parented to that control, so it INHERITS the control's
+    // transform. Pressing the trigger therefore scaled the whole popup with it - the popup opened at
+    // 0.97 while the press-released animation was still returning to 1.0, which is exactly the reported
+    // "the dropdown appears offset first, then slides back into place". The popup has its own 0.96
+    // enter animation on top of that, so the two compounded.
+    //
+    // Scaling `background`, `contentItem` and `indicator` instead gives the identical press feedback and
+    // cannot reach the popup, because none of them is the popup's parent. The value is shared through
+    // `pressScale` so the three stay in step.
+    // 按压反馈：缩放的是"外壳"，绝不是控件本身。
+    //
+    // # 它替换掉的缺陷
+    //
+    // 缩放动画原本挂在这个根元素上：
+    //
+    //     scale: control.pressed && control.enabled ? control.metrics.uiPressScale : 1.0
+    //     Behavior on scale { ... }
+    //
+    // 在控件内部声明的 `Popup` 以该控件为父元素，因此它会"继承"控件的变换。于是按下触发器会连整个弹出层
+    // 一起缩放——弹出层在 0.97 的状态下打开，而"松开"的动画还在回到 1.0，这正是被报告的"下拉框先偏移、
+    // 然后滑回原位"。弹出层自己还有一个 0.96 的入场动画叠加在上，两者互相放大。
+    //
+    // 改为缩放 `background`、`contentItem` 与 `indicator`，按压反馈完全相同，却不可能波及弹出层，因为
+    // 它们都不是弹出层的父元素。三者通过 `pressScale` 共享同一个值，保持一致。
+    readonly property real pressScale: control.enabled && control.pressed
+                                       ? control.metrics.uiPressScale : 1.0
 
     contentItem: Text {
         leftPadding: 0
@@ -52,6 +78,13 @@ ComboBox {
         color: control.ui.foreground
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
+        scale: control.pressScale
+        Behavior on scale {
+            NumberAnimation {
+                duration: control.metrics.uiPressMs
+                easing.type: Easing.OutCubic
+            }
+        }
     }
 
     indicator: Text {
@@ -61,6 +94,13 @@ ComboBox {
         font.pixelSize: control.metrics.uiFontSizeSm
         color: control.ui.mutedForeground
         visible: control.enabled
+        scale: control.pressScale
+        Behavior on scale {
+            NumberAnimation {
+                duration: control.metrics.uiPressMs
+                easing.type: Easing.OutCubic
+            }
+        }
     }
 
     background: Rectangle {
@@ -71,8 +111,15 @@ ComboBox {
         border.color: control.activeFocus || control.popup.visible
                       ? control.ui.ring : control.ui.border
         border.width: 1
+        scale: control.pressScale
         Behavior on color { ColorAnimation { duration: control.metrics.uiAnimationMs } }
         Behavior on border.color { ColorAnimation { duration: control.metrics.uiAnimationMs } }
+        Behavior on scale {
+            NumberAnimation {
+                duration: control.metrics.uiPressMs
+                easing.type: Easing.OutCubic
+            }
+        }
 
         Rectangle {
             anchors.fill: parent
@@ -114,6 +161,16 @@ ComboBox {
         required property var modelData
         width: control.width - 8
         height: control.metrics.uiControlHeightSm
+        // A row can declare itself unselectable (an adapter Windows cannot
+        // classify): grey it out and refuse the click. The settings model also
+        // reverts a keyboard selection, so both routes are covered.
+        // 行可以声明自身不可选（Windows 无法归类的显卡）：置灰并拒绝点击。设置模型
+        // 也会回退键盘选择，因此两条路径都被覆盖。
+        readonly property bool disabled: row.modelData !== undefined
+                                         && row.modelData !== null
+                                         && row.modelData.disabled === true
+        enabled: !row.disabled
+        opacity: row.disabled ? 0.45 : 1.0
         highlighted: control.highlightedIndex === index
         leftPadding: control.metrics.uiPaddingX
         rightPadding: control.metrics.uiPaddingX
@@ -188,6 +245,11 @@ ComboBox {
     }
 
     popup: Popup {
+        // Named so a check can open it without simulating a mouse press. The popup has no visual parent
+        // until it is opened, which makes it unreachable from the window's object tree by anything else.
+        // 命名使检查能在不模拟鼠标按下的情况下打开它。弹出层在打开之前没有可视父元素，这使窗口的对象树
+        // 里没有其他办法够到它。
+        objectName: "comboPopup"
         y: control.height + 4
         width: control.width
         implicitHeight: Math.min(contentItem.implicitHeight + 8, 260)

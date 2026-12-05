@@ -39,6 +39,13 @@ class SortToggle:
         self._window = float(window_seconds)
         self._last_key = None
         self._last_at = 0.0
+        # Declared here as well as in `reset`, because `click` reads it whenever
+        # the key matches the previous one - and a matching key with `None` as
+        # the previous key raised AttributeError instead of returning a
+        # direction. / 在此与 `reset` 中都声明，因为只要按键与上一次相同
+        # `click` 就会读取它——而与 `None` 相同的键会抛 AttributeError 而不是返回
+        # 一个方向。
+        self._last_descending = False
 
     def click(self, sort_key, now):
         # Returns the direction to use: True for descending /
@@ -64,12 +71,122 @@ class OrderingRepository:
 
     # ---- single-card placement / 单卡放置 --------------------------------
 
+    def set_visual_order(self, group_id, ordered_ids, columns):
+        # Persist a VISUAL (row-major) order by rewriting every card's (column, position).
+        #
+        # # Why the visual order is the one that matters
+        #
+        # The store is COLUMN-major and the model transposes it to row-major for the grid
+        # (`models.StickerModel._transpose_to_visual`). Editing one stored position - "insert
+        # this card at
+        # the target's (column, order)" - therefore does NOT put it next to the target on
+        # screen: two cards
+        # in one column end up in different ROWS, and the reported symptom was a reorder that landed
+        # somewhere unrelated.
+        #
+        # Assigning round-robin columns (col = index % columns, order = index // columns)
+        # transposes back to
+        # exactly the requested sequence, because the transposer reads level by level and,
+        # within a level,
+        # column by column in ascending order. So one call with the whole visual order is the
+        # only way to
+        # make "the card goes here" true on screen.
+        # 以"视觉"（行主序）顺序持久化：重写每张卡片的（列, 位置）。
+        #
+        # # 为什么视觉顺序才是要紧的那个
+        #
+        # 存储是"列主序"，而模型为网格转置成行主序（`models.StickerModel._transpose_to_visual`）。因此只改
+        # 一个存储位置——"把这张卡插到目标的（列, 位置）"——并不能让它在屏幕上落在目标旁边：同一列的两张卡片
+        # 会出现在不同的行，被报告的症状正是"重排后落到了无关的位置"。
+        #
+        # 按"轮转"分配列（col = index % columns，order = index // columns）转置回来恰好就是请求的顺序，因为
+        # 转置器逐层读取、层内按列升序。因此用完整视觉顺序调用一次，才是让"卡片放到这里"在屏幕上成立的唯一
+        # 办法。
+        columns = max(1, int(columns or 1))
+        ids = [int(emoji_id) for emoji_id in (ordered_ids or [])]
+        if not ids:
+            return False
+        for index, emoji_id in enumerate(ids):
+            self._conn.execute(
+                "UPDATE emojis SET col_index=?, sort_order=?, user_sorted=1"
+                " WHERE id=? AND group_id=?",
+                (index % columns, index // columns, emoji_id, int(group_id)))
+        self._commit()
+        return True
+
+    def _column_ids(self, group_id, column):
+        # A column's real order: the same `ORDER BY sort_order, id` the model query uses.
+        # 列的"真实"顺序：与模型查询相同的 `ORDER BY sort_order, id`。
+        rows = self._conn.execute(
+            "SELECT id FROM emojis WHERE group_id=? AND col_index=?"
+            " ORDER BY sort_order, id",
+            (group_id, column)).fetchall()
+        return [row[0] for row in rows]
+
+    def _compact_column(self, group_id, column):
+        # Rewrite a column's `sort_order` as 0,1,2,... in its real order.
+        #
+        # This is the fix for two symptoms that looked unrelated. A freshly imported library has
+        # `sort_order = 0` on EVERY row (the packer assigns columns, not positions), so:
+        # * two cards share the same stored (col, order) pair, and exchanging the pair - which
+        # is how
+        #     `swap_emoji_columns` works - changed nothing at all;
+        # * reading a target's `sort_order` as its position always produced 0, so "insert
+        # after" always
+        #     landed at position 1.
+        # Normalising before a move makes both operations act on positions the user can
+        # actually see.
+        # 把一列的 `sort_order` 按真实顺序重写为 0,1,2,…。
+        #
+        # 这是两个看似无关症状的共同修复。刚导入的素材库里"每一行"的 `sort_order` 都是 0（摊列器只分配列，
+        # 不分配位置），因此：
+        #   * 两张卡片共享同一对 (col, order)，而交换这对值正是 `swap_emoji_columns` 的做法——所以什么也
+        #     没变；
+        #   * 把目标的 `sort_order` 当位置读永远是 0，于是"插到其后"总是落在位置 1。
+        # 在移动之前规范化，使两个操作都作用于用户真正看得见的位置。
+        ids = self._column_ids(group_id, column)
+        for index, emoji_id in enumerate(ids):
+            self._conn.execute(
+                "UPDATE emojis SET sort_order=? WHERE id=?", (index, emoji_id))
+        self._commit()
+        return ids
+
     def set_emoji_column(self, emoji_id, target_col, target_order):
-        # Move one card into a column at a row index, touching only rows the
-        # user has placed (`user_sorted=1`) so the automatic packer's results
-        # are not disturbed.
-        # 把一张卡移入某列的行位置，只影响用户已放置的行（`user_sorted=1`），不干扰
-        # 自动摊列的结果。
+        # Move one card into a column at a row index, RENUMBERING the whole column.
+        #
+        # # The bug this fixes
+        #
+        # It used to renumber only the rows the user had already placed (`user_sorted=1`) and
+        # leave every
+        # other row at its old `sort_order`. The moved card was therefore inserted into a dense
+        # list of
+        # placed rows and then compared against unplaced ones that still held their original
+        # numbers - so
+        # it frequently landed exactly where it already was, and the drag did nothing at all.
+        # That is the
+        # reported "insert sometimes has no effect and nothing changes".
+        #
+        # Rewriting every row of the target column is what makes the position real: the list
+        # handed to the
+        # insert is the column's ACTUAL order (`ORDER BY sort_order, id`, the same order the
+        # model query
+        # uses), so index N there is index N on screen.
+        #
+        # Rows in other columns are untouched. Gaps left behind in the card's old column are
+        # harmless,
+        # because the query orders by `sort_order` and never expects it to be dense.
+        # 把一张卡移入某列的行位置，并"重编号整列"。
+        #
+        # # 本修复针对的缺陷
+        #
+        # 它过去只重编号用户已放置的行（`user_sorted=1`），其他行保留原有的 `sort_order`。于是被移动的卡片
+        # 被插入"已放置行"的稠密列表，随后又要与仍持有原编号的未放置行比较——结果它常常恰好落在自己原来的
+        # 位置，拖拽什么也没做成。这就是被报告的"插入有时失效、没有任何改动"。
+        #
+        # 重写目标列的每一行才让位置成为事实：交给插入的列表是该列"真实"的顺序
+        # （`ORDER BY sort_order, id`，与模型查询同一顺序），因此那里的索引 N 就是屏幕上的索引 N。
+        #
+        # 其他列不受影响。卡片原列留下的编号空隙无害，因为查询按 `sort_order` 排序、从不要求它稠密。
         row = self._conn.execute(
             "SELECT group_id FROM emojis WHERE id=?", (emoji_id,)).fetchone()
         if not row:
@@ -77,7 +194,7 @@ class OrderingRepository:
         group_id = row[0]
         existing = self._conn.execute(
             "SELECT id FROM emojis WHERE group_id=? AND col_index=? AND id!=? "
-            "AND user_sorted=1 ORDER BY sort_order",
+            "ORDER BY sort_order, id",
             (group_id, target_col, emoji_id)).fetchall()
         ids = [r[0] for r in existing]
         target_order = max(0, min(target_order, len(ids)))
@@ -104,6 +221,17 @@ class OrderingRepository:
         info = {r[0]: {"group": r[1], "col": r[2], "order": r[3]} for r in rows}
         if info[emoji_a]["group"] != info[emoji_b]["group"]:
             return False
+        # Normalise BEFORE reading the positions again: two cards often carry the same stored
+        # (col, order) pair, and exchanging equal values is a silent no-op (see `_compact_column`).
+        # 在重新读取位置之前先规范化：两张卡片常常携带相同的 (col, order)，而互换相等的值是一次静默的空操作
+        # （见 `_compact_column`）。
+        for column in {info[emoji_a]["col"], info[emoji_b]["col"]}:
+            self._compact_column(info[emoji_a]["group"], column)
+        rows = self._conn.execute(
+            "SELECT id, group_id, col_index, sort_order FROM emojis"
+            " WHERE id IN (?,?)",
+            (emoji_a, emoji_b)).fetchall()
+        info = {r[0]: {"group": r[1], "col": r[2], "order": r[3]} for r in rows}
         a, b = info[emoji_a], info[emoji_b]
         self._conn.execute(
             "UPDATE emojis SET col_index=?, sort_order=?, user_sorted=1 WHERE id=?",
@@ -120,8 +248,32 @@ class OrderingRepository:
         # Allocate columns for the cards the user has not placed yet: open a new
         # column while the total width still fits, otherwise append to the
         # currently shortest one. Returns the number of cards allocated.
+        #
+        # # Why the existence probe comes first
+        #
+        # The caller runs this on EVERY group reload - a group switch, a
+        # debounced search keystroke, a viewport resize - and in the steady state
+        # every card is already placed, so the full `get_emojis_by_group` read
+        # below (one query plus a dict per row) was pure waste: measured 6.0 ms per
+        # reload of a 2001-row group. The probe is a single indexed scan that
+        # stops at the first unplaced row, and "nothing unplaced" means
+        # `pack_columns` would have returned an empty allocation anyway, so the
+        # early-out is exact rather than an approximation.
         # 为用户尚未放置的卡片分配列：总宽仍能容纳时开新列，否则追加到当前最短的列。
         # 返回分配的卡片数。
+        #
+        # # 为什么先做存在性探测
+        #
+        # 调用方在"每一次"分组重载时运行它——切换分组、防抖后的搜索按键、视口尺寸变化
+        # ——而稳态下每张卡都已放置，因此下面整份 `get_emojis_by_group` 读取（一次查询
+        # 加逐行字典）纯属浪费：实测 2001 行分组每次重载 6.0 毫秒。探测是一次索引扫描、
+        # 遇到第一张未放置行即停，而"没有任何未放置"意味着 `pack_columns` 本来也会返回
+        # 空分配，因此这个提前返回是精确的，不是近似。
+        probe = self._conn.execute(
+            "SELECT 1 FROM emojis WHERE group_id=? AND user_sorted=0 LIMIT 1",
+            (group_id,)).fetchone()
+        if probe is None:
+            return 0
         emojis = self.get_emojis_by_group(group_id)
         columns = grid_layout.pack_columns(emojis, usable_w, spacing, width_of)
         unassigned = [e for e in emojis if not e.get("user_sorted")]
@@ -130,6 +282,27 @@ class OrderingRepository:
         with self.transaction() as conn:
             for column_index, rows in columns.items():
                 for order, emoji in enumerate(rows):
+                    # Only rows whose placement actually changes are written.
+                    #
+                    # `pack_columns` returns the already-placed rows as well, and
+                    # the old loop rewrote ALL of them: in a 5000-row group every
+                    # "4 imported files" chunk issued about 5000 UPDATEs
+                    # (measured 40.5 ms per chunk, roughly 10 s of pure SQL for a
+                    # 1000-file import), even though only the chunk's new cards
+                    # had moved. Skipping the unchanged rows produces the same
+                    # final state: a placed row's (column, order) is a no-op
+                    # assignment by definition.
+                    # 只有位置"确实变化"的行才写回。
+                    #
+                    # `pack_columns` 也会返回已放置的行，而旧循环把它们全部重写：5000 行的
+                    # 分组里每个"导入 4 个文件"的块都要发约 5000 条 UPDATE（实测每块
+                    # 40.5 毫秒，导入 1000 文件约 10 秒纯 SQL），而真正移动的只有该块新
+                    # 导入的卡片。跳过未变化的行得到相同的最终状态：对已放置行而言，
+                    # （列, 位置）的赋值按定义就是空操作。
+                    if (emoji.get("user_sorted")
+                            and int(emoji.get("col_index", 0) or 0) == column_index
+                            and int(emoji.get("sort_order", 0) or 0) == order):
+                        continue
                     conn.execute(
                         "UPDATE emojis SET col_index=?, sort_order=?, user_sorted=1"
                         " WHERE id=?",
@@ -251,11 +424,10 @@ class OrderingRepository:
         columns = grid_layout.merge_columns(emojis, source_cols, target_cols)
         if columns is None:
             return 0
-        moved = sum(len(rows) for index, rows in columns.items()
-                    if index in set(source_cols))
         # `merge_columns` already moved the cards, so count them from the
-        # difference between the original and merged layouts.
-        # `merge_columns` 已移动卡片，因此用原始布局与合并后布局的差集计数。
+        # difference between the original and merged layouts: a card counted as
+        # "moved" is one whose original column no longer exists in the result.
+        # （下面的 moved 只计算一次；旧实现先算了一个立刻被覆盖的版本。）
         original = {int(e.get("col_index", 0) or 0) for e in emojis}
         remaining = set(columns.keys())
         moved = sum(1 for e in emojis

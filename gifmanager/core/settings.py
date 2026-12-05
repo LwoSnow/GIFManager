@@ -24,6 +24,7 @@ per-platform capability gate.
 都由该声明推导——键清单、校验器、序列化、"改了什么"的差分，以及按平台的能力门控。
 """
 import dataclasses
+import math
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -61,6 +62,14 @@ HOVER_ZOOM_MIN = 1.0
 HOVER_ZOOM_MAX = 2.0
 CARD_SCALE_MIN = 0.5
 CARD_SCALE_MAX = 2.0
+# How far one wheel notch travels, as a fraction of the platform's own delta. 1.0 keeps the system
+# distance; the range runs from a quarter of it to three times, which covers "barely moves"
+# through "one
+# notch crosses the window".
+# 一格滚轮行进的距离，以平台自身增量的比例表示。1.0 保持系统距离；范围从四分之一到三倍，覆盖
+# "几乎不动"到"一格跨过整个窗口"。
+SCROLL_SENSITIVITY_MIN = 0.25
+SCROLL_SENSITIVITY_MAX = 3.0
 NAME_FONT_MIN = 1
 NAME_FONT_MAX = 20
 TEXT_LIMIT_MIN = 20
@@ -120,6 +129,7 @@ class AppSettings:
     card_scale: float = setting(1.0, "card_size")
     hover_preview_enabled: bool = setting(True, "hover_preview_enable")
     hover_zoom: float = setting(1.15, "hover_zoom")
+    scroll_sensitivity: float = setting(1.0, "scroll_sensitivity")
 
     # -- text preview / 文字预览 -------------------------------------------
     text_preview_limit_single: int = setting(100, "text_preview_single")
@@ -226,16 +236,28 @@ def coerce_int(value, default=0, minimum=None, maximum=None):
     # When QSettings reads an integer key whose stored type is a string (a
     # corrupted registry value, or a value written by a different release), Qt
     # returns the raw string; an unguarded `int()` over it used to abort startup.
+    #
+    # `OverflowError` is caught too because `json.load` accepts `Infinity` and an
+    # overflowing literal such as `1e400`, and `int(float("inf"))` raises it - a
+    # hand-edited settings file could therefore stop the application from
+    # starting, while every OTHER corrupt value was designed to fall back to its
+    # default. `math.isfinite` also rejects NaN before the conversion.
     # 能在脏设置存储下存活的数值强制转换。
     #
     # 当 QSettings 读取一个存储类型为字符串的整数键时（注册表值损坏，或由其他版本
     # 写入），Qt 返回原始字符串；未加保护的 `int()` 曾因此中断启动。
+    #
+    # `OverflowError` 也必须捕获，因为 `json.load` 接受 `Infinity` 与溢出字面量
+    # （如 `1e400`），而 `int(float("inf"))` 会抛出它——手改的设置文件因此能让程序
+    # 无法启动，而其他所有损坏值都设计为回退默认值。`math.isfinite` 还会在转换前
+    # 拒绝 NaN。
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         try:
-            number = int(float(value))
-        except (TypeError, ValueError):
+            candidate = float(value)
+            number = int(candidate) if math.isfinite(candidate) else int(default)
+        except (TypeError, ValueError, OverflowError):
             number = int(default)
     if minimum is not None:
         number = max(minimum, number)
@@ -346,15 +368,83 @@ def migrate(mapping):
         result["gpu_accel"] = result["gpu_render"]
 
     if "hotkey" not in result and ("hotkey_mods" in result or "hotkey_vk" in result):
+        # A legacy `vk` of 0 means "no shortcut was chosen": reset the modifiers
+        # with it, or a modifier-only binding is left behind. A non-zero `vk` keeps
+        # its modifiers and takes the default key, because the old numeric virtual
+        # key is not translated into a portable key name here.
+        # The key written is the DEFAULT KEY, not an empty one: an empty key now
+        # means "the user explicitly cleared the shortcut" and must stay cleared,
+        # while migration is about files that predate the clearable field.
+        # 旧格式里 `vk` 为 0 表示"没有选择过快捷键"：修饰键一并重置，否则会留下一个只有
+        # 修饰键的绑定。非零 `vk` 保留其修饰键并取默认键，因为旧式数字虚拟键码在此不翻译为
+        # 可移植按键名。
+        # 写入的是"默认键"而不是空字符串：空字符串现在表示"用户明确清空了快捷键"、必须保持
+        # 为空，而迁移针对的是早于"可清空"这一特性的文件。
+        modifiers = coerce_int(result.get("hotkey_mods"), 0)
+        if coerce_int(result.get("hotkey_vk"), 0) == 0:
+            modifiers = 0
         result["hotkey"] = {
-            "modifiers": coerce_int(result.get("hotkey_mods"), 0),
-            "key": "" if coerce_int(result.get("hotkey_vk"), 0) == 0
-            else hotkey_core.DEFAULT_KEY,
+            "modifiers": modifiers,
+            "key": hotkey_core.DEFAULT_KEY,
         }
     return result
 
 
 # ---- serialisation / 序列化 --------------------------------------------------------
+
+# Keys 1.0.6 stored under the SAME names this release uses. Anything not listed
+# here (the Qt hotkey pair, the geometry blob) needs a conversion that the
+# front-end supplies, because it needs Qt to interpret.
+# 1.0.6 以"相同名称"存储、可直接继承的键。未列出的（Qt 热键整数对、几何数据块）
+# 需要前端提供转换，因为解释它们需要 Qt。
+LEGACY_SETTING_KEYS = (
+    "theme", "language", "show_emoji_name", "name_font_size", "card_scale",
+    "hover_preview_enabled", "hover_zoom", "text_preview_limit_single",
+    "text_preview_limit_multi", "global_sort_enabled", "global_sort_by",
+    "global_sort_desc", "send_mode", "auto_input", "auto_convert_gif",
+    "ffmpeg_enabled", "ffmpeg_path", "thread_count", "gif_render_mode",
+    "gif_render_count", "gpu_accel", "gpu_viewport", "gpu_pref",
+    "remember_group", "always_on_top", "autostart", "auto_update",
+    "last_group_name",
+)
+
+
+def from_legacy(values, hotkey_storage=None):
+    # Translate 1.0.6's QSettings mapping into this release's settings mapping, for
+    # a first run that has no `settings.json` yet.
+    #
+    # Two values need arithmetic: 1.0.6 stored `card_scale` and `hover_zoom` as
+    # integer PERCENTAGES (100, 115), while this release stores fractions (1.0,
+    # 1.15). Everything else is copied and left to `from_mapping`'s coercion, which
+    # already tolerates the strings QSettings returns.
+    # 把 1.0.6 的 QSettings 映射转换为本发布的设置映射，供尚无 `settings.json` 的首次
+    # 运行使用。
+    #
+    # 两个取值需要算术：1.0.6 把 `card_scale` 与 `hover_zoom` 存为整数"百分比"
+    # （100、115），而本发布存小数（1.0、1.15）。其余原样复制，交给 `from_mapping`
+    # 的强制转换——它已能容忍 QSettings 返回的字符串。
+    result = {}
+    legacy = dict(values or {})
+    for key in LEGACY_SETTING_KEYS:
+        if key not in legacy:
+            continue
+        value = legacy[key]
+        if value is None or value == "":
+            continue
+        result[key] = value
+
+    for key, default_percent in (("card_scale", 100), ("hover_zoom", 115)):
+        if key not in result:
+            continue
+        percent = coerce_int(result[key], default_percent, 1, 1000)
+        # A value already in fraction form (a hand-written file) is kept as-is.
+        # 已经是小数形式的值（手写文件）保持不变。
+        result[key] = (percent / 100.0) if percent > 2 else float(percent)
+
+    if hotkey_storage:
+        result["hotkey"] = dict(hotkey_storage)
+    return result
+
 
 def from_mapping(mapping):
     # Build settings from a raw key/value mapping, coercing and clamping every
@@ -378,6 +468,9 @@ def from_mapping(mapping):
         raw("hover_preview_enabled"), True)
     values["hover_zoom"] = coerce_float(
         raw("hover_zoom"), 1.15, HOVER_ZOOM_MIN, HOVER_ZOOM_MAX)
+    values["scroll_sensitivity"] = coerce_float(
+        raw("scroll_sensitivity"), 1.0,
+        SCROLL_SENSITIVITY_MIN, SCROLL_SENSITIVITY_MAX)
 
     values["text_preview_limit_single"] = coerce_int(
         raw("text_preview_limit_single"), 100, TEXT_LIMIT_MIN, TEXT_LIMIT_MAX)
@@ -464,6 +557,7 @@ def to_mapping(settings):
         "card_scale": settings.card_scale,
         "hover_preview_enabled": settings.hover_preview_enabled,
         "hover_zoom": settings.hover_zoom,
+        "scroll_sensitivity": settings.scroll_sensitivity,
         "text_preview_limit_single": settings.text_preview_limit_single,
         "text_preview_limit_multi": settings.text_preview_limit_multi,
         "global_sort_enabled": settings.global_sort_enabled,
@@ -625,6 +719,7 @@ __all__ = [
     "HOVER_ZOOM_MAX",
     "HOVER_ZOOM_MIN",
     "LEGACY_KEYS",
+    "LEGACY_SETTING_KEYS",
     "NAME_FONT_MAX",
     "NAME_FONT_MIN",
     "RENDER_AUTO",
@@ -649,6 +744,7 @@ __all__ = [
     "diff",
     "effective_gif_limit",
     "effective_thread_count",
+    "from_legacy",
     "from_mapping",
     "gpu_pref_high",
     "gpu_pref_power",

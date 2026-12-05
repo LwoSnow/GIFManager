@@ -135,6 +135,54 @@ Item {
                 font.pixelSize: theme.fontSizeBody
             }
 
+            // The two maintenance actions, SIDE BY SIDE.
+            //
+            // They used to be two separate centred buttons, one under the other, and because each was
+            // centred on its own text width the pair read as a ragged stack (72 px above 98 px, both
+            // individually centred) rather than as a row of actions. A `RowLayout` aligned centre fixes
+            // both: the gap is uniform and the pair has one visual centre.
+            //
+            // They stay together because both are maintenance, not preferences: "check for updates" and
+            // "clear all logs" are the two things a user does when something is wrong.
+            // 两个维护动作"并排"。
+            //
+            // 它们过去是两个独立的居中按钮，一上一下，而由于各自按自己的文字宽度居中，这一对读起来是参差的
+            // 堆叠（72px 在 98px 之上，各自居中），而不是一排动作。居中的 `RowLayout` 同时修好两件事：
+            // 间距一致，整对只有一个视觉中心。
+            //
+            // 两者放在一起，是因为它们都属于维护而非偏好："检查更新"与"清除所有日志"是用户遇到问题时
+            // 会做的两件事。
+            RowLayout {
+                Layout.alignment: Qt.AlignHCenter
+                Layout.topMargin: theme.spacing
+                spacing: theme.spacingTight
+
+                // A manual update check. The dialog existed with no way to reach it, so
+                // the one place a user looks for "is there a newer version?" offers it.
+                // 手动检查更新。对话框一直存在却没有入口，于是用户寻找"有新版本吗？"的那个地方
+                // 应当提供它。
+                UiButton {
+                    size: "sm"
+                    variant: "outline"
+                    text: page.app ? page.app.trE("update_check",
+                                                  page.app.languageEpoch) : ""
+                    onClicked: if (page.app) page.app.checkForUpdates()
+                }
+
+                // 1.0.6 offered "clear all logs" in its settings; the QML front-end
+                // dropped the entry while keeping the function. It lives next to the
+                // update button because both are maintenance actions, not preferences.
+                // 1.0.6 在设置里提供"清除所有日志"；QML 前端丢掉了入口却留着函数。它放在
+                // 更新按钮旁边，因为两者都是维护动作而非偏好设置。
+                UiButton {
+                    size: "sm"
+                    variant: "outline"
+                    text: page.app ? page.app.trE("clear_logs",
+                                                  page.app.languageEpoch) : ""
+                    onClicked: if (page.app) page.app.clearLogs()
+                }
+            }
+
             Rectangle {
                 Layout.fillWidth: true
                 Layout.topMargin: theme.spacingLoose

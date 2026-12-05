@@ -19,9 +19,11 @@ Qt signals; a different front-end adapts them to whatever it has.
 import logging
 import os
 import threading
+import time
 
 from gifmanager import APP_NAME, __version__
 from gifmanager.backend.settings_store import JsonSettingsStore
+from gifmanager.core import fileops, legacy_library
 from gifmanager.core import hotkeys as hotkey_core
 from gifmanager.core import lang, logging_setup, paths, settings as settings_model
 from gifmanager.core.imaging.converter import MediaConverter
@@ -55,6 +57,16 @@ CHANGE_SETTINGS = "settings"    # settings changed / 设置发生变化
 CHANGE_LANGUAGE = "language"    # the active language changed / 当前语言发生变化
 
 
+# Marker left behind by a cancelled first-run migration. Its presence tells the
+# next start that an empty database may have been created by opening the store.
+# 被取消的首次迁移留下的标记。它的存在告诉下次启动：打开存储可能创建了一个空数据库。
+ADOPTION_MARKER = ".adoption-incomplete"
+
+# Records a permanent "do not ask" per legacy folder the user declined to merge.
+# 记录用户拒绝合并的每个旧目录，表示"不要再问"。
+LEGACY_MERGE_MARKER = ".legacy-merge-dismissed"
+
+
 class Backend:
     # Application services, wired once and shared by the whole process.
     #
@@ -66,13 +78,49 @@ class Backend:
     # 除了打开数据存储，构造刻意没有副作用：不碰窗口、托盘图标或全局热键，因此
     # 无界面测试可以构建后端并演练每一个服务。
     def __init__(self, data_dir=None, settings_store=None, converter=None,
-                 language_manager=None):
+                 language_manager=None, adoption_progress=None,
+                 adoption_cancel=None):
         # The platform's directory rules and subprocess policy are installed
         # before anything reads a path or spawns a process.
         # 在读取任何路径或启动任何子进程之前，先安装平台的目录规则与子进程策略。
         install_platform_paths()
 
         self.data_dir = data_dir or paths.data_dir()
+        # Remembered for the legacy-merge prompt, which follows the SAME rule as the adoption
+        # above: an
+        # explicit `data_dir` means a test or a portable run, and asking such a caller to merge
+        # a library
+        # found on the developer's machine would open a modal dialog over the thing being tested.
+        # 供旧库合并提示使用，规则与上面的"接收"一致：显式传入 `data_dir` 意味着测试或便携运行，向这类
+        # 调用方询问是否合并"开发者机器上"找到的素材库，会在被测界面之上弹出一个模态对话框。
+        self._data_dir_was_explicit = data_dir is not None
+
+        # Adopt a 1.0.6 library the FIRST time this release runs.
+        #
+        # 1.0.6 kept its database in `<program>/data` (portable) or
+        # `Documents/GIFManager` (installed); this release uses the per-user data
+        # directory. Without this step an upgrading user starts to an empty library
+        # while their stickers sit untouched in the old folder - the single biggest
+        # upgrade hazard this rewrite had. The COPY leaves the original in place, so a
+        # failed adoption costs nothing and a user who dislikes the result can go back.
+        #
+        # Skipped when the caller passed an explicit `data_dir` (tests and portable
+        # runs), because adopting a real library into a temporary directory would be
+        # both surprising and slow.
+        # 在本次发布"第一次"运行时接收 1.0.6 的素材库。
+        #
+        # 1.0.6 把数据库放在 `<程序>/data`（便携）或 `Documents/GIFManager`（安装版）；
+        # 本发布使用按用户的数据目录。没有这一步，升级的用户会面对一个空素材库，而贴纸
+        # 原封不动躺在旧目录里——这是本次重写最大的升级隐患。复制会保留原目录，因此接收
+        # 失败没有代价，用户若不满意也能退回。
+        #
+        # 调用方显式传入 `data_dir` 时跳过（测试与便携运行）：把真实素材库接收进临时目录
+        # 既令人意外又慢。
+        self.legacy_library_source = ""
+        self.legacy_library_cancelled = False
+        if data_dir is None:
+            self.legacy_library_source = self._adopt_legacy_library(
+                progress=adoption_progress, cancel=adoption_cancel)
 
         self.settings_store = settings_store or JsonSettingsStore(
             path=_settings_path(self.data_dir))
@@ -123,12 +171,370 @@ class Backend:
         self.platform = current_platform()
         self._platform_report = None
 
+        # Re-assert the autostart entry on every start when it is enabled.
+        #
+        # It used to be written only when the setting CHANGED, so an entry that was
+        # removed by a cleanup tool - or left pointing at an old executable after the
+        # application was moved - stayed broken while the switch still said "on".
+        # 启用时每次启动都重新确认自启项。
+        #
+        # 它过去只在设置"变化"时写入，于是被清理工具删掉的自启项——或在程序被移动后仍指向
+        # 旧可执行文件的项——会一直坏着，而开关还显示"开"。
+        if self.settings.autostart:
+            try:
+                self.apply_autostart()
+            except Exception:
+                log.exception("backend: re-asserting autostart failed")
+
+        # Re-assert the GPU preference only when acceleration is ON; see the method
+        # for why startup must never clear a preference.
+        # 仅在加速开启时重新确认 GPU 偏好；启动为何绝不清除偏好见该方法。
+        if self.settings.gpu_accel:
+            try:
+                self.apply_gpu_preference()
+            except Exception:
+                log.exception("backend: re-asserting the GPU preference failed")
+
         self._subscribers = []
         self._lock = threading.RLock()
         self._closed = False
+        # GPU information cache. `None` means "the registry has not been read yet";
+        # the adapter list is a microsecond read, but it must not run on every
+        # settings-model row access.
+        # GPU 信息缓存。`None` 表示"注册表尚未读取"；适配器列表是微秒级读取，但不能在每次
+        # 设置模型取行时都跑。
+        self._gpu_installed = None
+        self._gpu_process = []
+        # True once the (slow) per-process probe has actually run, so the settings
+        # page can say "not probed yet" instead of claiming "no GPU usage".
+        # 为 True 表示（较慢的）按进程探测确实跑过，使设置页能说"尚未探测"，而不是声称
+        # "没有 GPU 使用"。
+        self._gpu_probed = False
 
         log.info("backend ready: data=%s platform=%s version=%s",
                  self.data_dir, self.platform.key, __version__)
+
+    def _legacy_library_candidates(self):
+        # Where 1.0.6 kept its library, most likely first.
+        #
+        # Portable 1.0.6: `<exe>/data`. An installed 1.0.6: `Documents/GIFManager`
+        # (the fallback its `_app_data_dir` used when the install directory was not
+        # writable). Running from source, the previous checkout sat next to this one,
+        # which is why the sibling `GIFManager/data` is listed too.
+        # 1.0.6 把素材库放在哪里，最可能的在前。
+        #
+        # 便携版 1.0.6：`<exe>/data`。安装版 1.0.6：`Documents/GIFManager`（其
+        # `_app_data_dir` 在安装目录不可写时使用的回退）。从源码运行时，上一个检出目录
+        # 就在本目录旁边，因此也列出同级的 `GIFManager/data`。
+        # Where a 1.x install actually kept its library.
+        #
+        # `Documents/GIFManager` is the real location: that is where the installed 1.x build
+        # wrote when its
+        # program folder was not writable, which is the case for every normal installation. A
+        # portable 1.x
+        # build used `<exe>/data`, so that is checked too - but only when THIS build is frozen,
+        # because in a
+        # source checkout `<exe>/data` would be the developer's own folder.
+        #
+        # The previous version also probed `<repo>/../GIFManager/data` and `<repo>/data`, i.e.
+        # the old
+        # project's checkout. That is a TEST library, not a user's storage: on this very
+        # machine it held 626
+        # stickers from development runs, and it sorted BEFORE Documents - so the merge prompt
+        # offered the
+        # test data to a user whose real library was elsewhere.
+        # 1.x 安装版真正存放素材库的位置。
+        #
+        # `Documents/GIFManager` 才是真实位置：安装在程序目录不可写时（对每一次正常安装都成立）1.x 就写在
+        # 那里。便携版 1.x 使用 `<exe>/data`，因此也检查它——但只在"本构建已冻结"时，因为源码检出里的
+        # `<exe>/data` 是开发者自己的目录。
+        #
+        # 上一版还探测 `<repo>/../GIFManager/data` 与 `<repo>/data`，也就是旧项目的检出目录。那是"测试"
+        # 素材库，不是用户的存储：就在这台机器上，它装着开发期间产生的 626 张贴纸，而且排在 Documents
+        # "之前"——于是合并提示会把测试数据推荐给真实素材库在别处的用户。
+        candidates = []
+        if paths.is_frozen():
+            candidates.append(os.path.join(paths.executable_dir(), "data"))
+        try:
+            from gifmanager import platform as platform_layer
+
+            # `path_function(...)`, not `platform.user_documents_dir()`: the platform package
+            # exposes the
+            # per-user directories THROUGH the running backend's override table, and there is no
+            # module-level
+            # `user_documents_dir`. The direct call raised
+            #     AttributeError: module 'gifmanager.platform' has no attribute 'user_documents_dir'
+            # which the surrounding `except` logged with a full traceback - so the Documents
+            # fallback never
+            # ran (a 1.0.6 install kept in Documents was never found) and every startup printed
+            # a traceback
+            # that looked like a crash.
+            # 用 `path_function(...)` 而不是 `platform.user_documents_dir()`：平台包是通过运行中后端的覆盖表
+            # 暴露这些按用户目录的，并不存在模块级的 `user_documents_dir`。直接调用会抛
+            #     AttributeError: module 'gifmanager.platform' has no attribute 'user_documents_dir'
+            # 而外层的 `except` 会把完整堆栈记进日志——于是 Documents 回退从未生效（放在 Documents 里的
+            # 1.0.6 安装永远找不到），且每次启动都打印一段看起来像崩溃的堆栈。
+            documents = platform_layer.path_function("user_documents_dir")()
+            if documents:
+                candidates.append(os.path.join(documents, "GIFManager"))
+        except Exception:
+            log.exception("backend: cannot resolve the documents directory")
+
+        # The previous checkout of this project, which is where a library written by a 1.x run
+        # from source actually lives.
+        #
+        # This entry was REMOVED once, on the reasoning that `<repo>/../GIFManager/data` is only
+        # test data. That was wrong for the machine that reported an empty library: the 626
+        # stickers were exactly there, nothing had been deleted, and with the entry gone there was
+        # no path left by which the application could see them. It is listed LAST, so an installed
+        # 1.x library in Documents still wins, and a merge is only ever OFFERED (the user confirms)
+        # or performed into an empty data directory - never in place, never destructive.
+        # 本项目的上一个检出目录，也就是"从源码运行的 1.x"真正写出素材库的地方。
+        #
+        # 这一项曾被"移除"，理由是 `<repo>/../GIFManager/data` 只是测试数据。对报告空素材库的那台机器
+        # 而言这是错的：626 张贴纸恰好就在那里，数据没有被删，而这一项消失后应用再没有任何路径能看见它们。
+        # 现在它排在"最后"，因此 Documents 里的 1.x 安装库优先；而且合并只会被"询问"（由用户确认）或在
+        # 数据目录为空时执行——绝不原地修改，绝不破坏。
+        try:
+            # `paths.executable_dir()` is the PACKAGE directory when running from source
+            # (`<repo>/gifmanager`), so the repository root is its parent and the sibling
+            # checkout is
+            # one level above that. A frozen build has no "previous checkout" to look at.
+            # 从源码运行时 `paths.executable_dir()` 是"包"目录（`<repo>/gifmanager`），因此仓库根是它的
+            # 父目录，而同级的上一个检出在再往上一层。冻结后的构建没有"上一个检出"可看。
+            if not paths.is_frozen():
+                repository = os.path.dirname(paths.executable_dir())
+                candidates.append(os.path.join(os.path.dirname(repository),
+                                               "GIFManager", "data"))
+        except Exception:
+            log.exception("backend: cannot resolve the previous checkout")
+
+        found = []
+        seen = set()
+        for candidate in candidates:
+            try:
+                absolute = os.path.abspath(candidate)
+            except OSError:
+                continue
+            if absolute in seen:
+                continue
+            seen.add(absolute)
+            if os.path.isfile(os.path.join(absolute, "emoji.db")):
+                found.append(absolute)
+        return found
+
+    def _library_is_empty(self, database):
+        # True when the library has no emoji rows. Read-only and defensive: a corrupt
+        # or missing database counts as NOT empty, so adoption never deletes something
+        # it does not understand.
+        # 素材库没有表情行时为 True。只读且防御性：损坏或缺失的数据库视为「非空」，使接收
+        # 绝不会删除它不理解的东西。
+        import sqlite3
+
+        try:
+            connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        except sqlite3.Error:
+            return False
+        try:
+            row = connection.execute("SELECT COUNT(*) FROM emojis").fetchone()
+            return bool(row) and int(row[0]) == 0
+        except sqlite3.Error:
+            return False
+        finally:
+            connection.close()
+
+    def _adopt_legacy_library(self, progress=None, cancel=None):
+        # Bring a legacy library into this release's (empty) data directory.
+        # Returns the source path when it adopted one, else "".
+        #
+        # The database file is the marker: `emojis/` alone could be a half-deleted
+        # folder, and adopting that would show rows pointing at nothing.
+        #
+        # # Why this is not a plain tree copy
+        #
+        # A library can hold gigabytes of stickers, and this runs BEFORE the window
+        # appears. Copying every byte would make the first launch look hung for
+        # minutes. `fileops.adopt_tree` hard-links the images instead: the bytes stay
+        # in one place, the old folder keeps working, and the cost is one directory
+        # entry per file. The SQLite files are copied (this application writes them
+        # in place), which is what keeps the OLD database untouched.
+        # 把旧素材库纳入本次发布（尚为空）的数据目录。接收成功时返回来源路径，否则返回 ""。
+        #
+        # 判据是数据库文件：只有 `emojis/` 可能是个删了一半的目录，接收它会产生指向空
+        # 无的记录。
+        #
+        # # 为什么不是普通整树复制
+        #
+        # 素材库可能有数 GB，而这段逻辑运行在窗口出现"之前"。逐字节复制会让首次启动看起来
+        # 卡住好几分钟。`fileops.adopt_tree` 改为对图片做硬链接：字节只存一处，旧目录仍
+        # 可用，代价是每个文件一个目录项。SQLite 文件会复制（本应用会原地写它们），这正是
+        # 让"旧"数据库保持原样的原因。
+        current_db = os.path.join(self.data_dir, "emoji.db")
+        marker = os.path.join(self.data_dir, ADOPTION_MARKER)
+        if os.path.isfile(marker) and os.path.isfile(current_db):
+            # A previous run was cancelled (or crashed) and its empty database was
+            # created by opening the store. Delete that empty database so the
+            # migration can run again; if the user added stickers meanwhile, keep
+            # their library and drop the marker instead.
+            # 上一次运行被取消（或崩溃），而它打开存储时创建了空数据库。删掉这个空库让迁移
+            # 重新运行；若用户其间添加了贴纸，则保留其素材库并删除标记。
+            if self._library_is_empty(current_db):
+                for suffix in ("", "-wal", "-shm"):
+                    fileops.remove_quietly(current_db + suffix)
+            else:
+                fileops.remove_quietly(marker)
+        if os.path.isfile(current_db):
+            return ""
+        for source in self._legacy_library_candidates():
+            if os.path.abspath(source) == os.path.abspath(self.data_dir):
+                continue
+            started = time.monotonic()
+            # The marker lets the NEXT start recognise a cancelled migration whose
+            # empty database was created by opening the store.
+            # 标记让下次启动识别出「被取消、且因打开存储而产生了空库」的迁移。
+            try:
+                with open(marker, "w", encoding="utf-8") as handle:
+                    handle.write(source + "\n")
+            except OSError:
+                log.exception("backend: cannot write the adoption marker")
+            try:
+                counts = fileops.adopt_tree(source, self.data_dir,
+                                            progress=progress, cancel=cancel)
+            except OSError:
+                log.exception("backend: cannot adopt the legacy library %s", source)
+                continue
+            elapsed = time.monotonic() - started
+            if counts.get("cancelled"):
+                self.legacy_library_cancelled = True
+                log.info("backend: the 1.0.6 adoption was cancelled; "
+                         "it will be retried on the next start")
+                return ""
+            if os.path.isfile(current_db):
+                fileops.remove_quietly(marker)
+                log.info("backend: adopted the 1.0.6 library at %s "
+                         "(%s files: %s linked, %s copied, %s failed) in %.2fs",
+                         source, counts["files"], counts["linked"],
+                         counts["copied"], counts["failed"], elapsed)
+                return source
+            log.warning("backend: adopted %s but no emoji.db arrived "
+                        "(%s files, %s failed, %.2fs)", source,
+                        counts["files"], counts["failed"], elapsed)
+        return ""
+
+    # ---- an ALREADY USED library meeting an older one / 已有库遇到旧库 -----
+    #
+    # `_adopt_legacy_library` above only runs when this release has no library yet: it is the
+    # upgrade path,
+    # and it is silent because there is nothing to overwrite. The situation below is the other
+    # half - the
+    # user already has stickers HERE and an older library exists elsewhere - and that one needs
+    # consent,
+    # because merging 600 stickers into a curated library is not a default.
+    # 上面的 `_adopt_legacy_library` 只在本次发布尚无素材库时运行：那是升级路径，之所以静默是因为没有
+    # 可覆盖的东西。下面的情形是另一半——用户"已经"在这里有贴纸，而别处还存在一个旧库——这一半需要征得
+    # 同意，因为把 600 张贴纸合并进一个被精心整理的库不是默认行为。
+
+    def _legacy_merge_marker(self):
+        # The file that records a permanent "no" per legacy folder.
+        # 记录对每个旧目录"永久不"的文件。
+        return os.path.join(self.data_dir, LEGACY_MERGE_MARKER)
+
+    def _dismissed_legacy_paths(self):
+        # Paths the user has already refused. A file, not a setting: it is a decision about
+        # THIS machine's
+        # folders, and the settings schema is synchronised into the library and shown in the UI.
+        # 用户已拒绝的路径。用文件而非设置项：这是关于"本机目录"的决定，而设置 schema 会被同步进素材库并
+        # 显示在界面上。
+        dismissed = set()
+        try:
+            with open(self._legacy_merge_marker(), "r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if line:
+                        dismissed.add(os.path.normcase(os.path.abspath(line)))
+        except OSError:
+            pass
+        return dismissed
+
+    def is_library_empty(self):
+        # True when the CURRENT library has no stickers. Public because the front-end uses it
+        # to tell the
+        # two upgrade situations apart.
+        # 当前素材库没有贴纸时为 True。公开它是因为前端用它区分两种升级情形。
+        return bool(self._library_is_empty(os.path.join(self.data_dir, "emoji.db")))
+
+    def pending_legacy_merge(self):
+        # Describe a legacy library the user may want to merge, or {} when there is nothing to
+        # ask about.
+        #
+        # Asked only when this library ALREADY has stickers: the empty case is handled by the
+        # automatic
+        # adoption, and asking about it would be a question with an obviously correct answer.
+        # 描述一个用户可能想合并的旧素材库；无事可问时返回 {}。
+        #
+        # 仅当本库"已有"贴纸时才有此问：空库情形由自动接收处理，对它提问等于问一个答案显然的问题。
+        if self._data_dir_was_explicit:
+            # See `_data_dir_was_explicit`: tests and portable runs supply their own folder and
+            # must not be
+            # interrupted by a question about this machine's libraries.
+            # 见 `_data_dir_was_explicit`：测试与便携运行自带目录，不应被"本机素材库"的问题打断。
+            return {}
+        # # Why an EMPTY library is asked too
+        #
+        # Automatic adoption runs only while this data directory has no `emoji.db`. The empty
+        # database is created the moment the window opens, so a first launch that found nothing left
+        # behind exactly the state in which adoption never runs again - and, with this condition in
+        # place, in which the user was never asked either: an empty grid, no question, and a real
+        # library sitting one folder away. An empty library is therefore asked as well.
+        # # 为什么"空素材库"也要询问
+        #
+        # 自动接收只在本数据目录"没有" `emoji.db` 时运行。而空数据库在窗口打开的那一刻就会被创建，因此一次
+        # "什么都没找到"的启动恰好留下了"接收永不再运行"的状态——若再叠加这个条件，用户连询问都得不到：
+        # 空白网格、没有提问，而真实素材库就在隔壁目录。因此空素材库同样询问。
+        dismissed = self._dismissed_legacy_paths()
+        current = os.path.normcase(os.path.abspath(self.data_dir))
+        for source in self._legacy_library_candidates():
+            absolute = os.path.abspath(source)
+            if os.path.normcase(absolute) == current:
+                continue
+            if os.path.normcase(absolute) in dismissed:
+                continue
+            described = legacy_library.describe(absolute)
+            if described and (described["stickers"] or described["groups"]):
+                return described
+        return {}
+
+    def merge_legacy_library(self, directory):
+        # Merge one legacy library into this one and report what happened.
+        # 把一个旧素材库合并进本库，并报告结果。
+        summary = legacy_library.merge_into(self.store, directory)
+        log.info("backend: merged the legacy library at %s "
+                 "(groups %s, images %s, texts %s, duplicates %s, missing %s, failed %s)",
+                 directory, summary["groups"], summary["stickers"], summary["texts"],
+                 summary["duplicates"], summary["missing"], summary["failed"])
+        if summary["stickers"] or summary["texts"] or summary["groups"]:
+            self.notify("library", {"action": "merge", "summary": summary})
+        # Recorded either way. A merge that brought something is DONE - asking again would
+        # offer to merge a
+        # library the user already merged. A merge that brought nothing (every file missing,
+        # every row a
+        # duplicate) is also answered: there is nothing left to contribute, and re-asking every
+        # start is
+        # noise. The marker means "this folder has been dealt with", which is what both cases are.
+        # 两种情况都记录。带来东西的合并已经"完成"——再问等于提议合并用户已经合并过的库。什么都没带来的合并
+        # （文件全缺、每行都是重复）同样已有答案：那里再无东西可贡献，每次启动重问只是噪音。标记的含义是
+        # "这个目录已经处理过"，而两种情形都符合。
+        self.dismiss_legacy_merge(directory)
+        return summary
+
+    def dismiss_legacy_merge(self, directory):
+        # Record a permanent refusal for `directory`.
+        # 记录对 `directory` 的永久拒绝。
+        try:
+            with open(self._legacy_merge_marker(), "a", encoding="utf-8") as handle:
+                handle.write(os.path.abspath(str(directory)) + "\n")
+        except OSError:
+            log.exception("backend: cannot record the refused legacy library")
 
     # ---- notifications / 通知 -------------------------------------------
 
@@ -199,12 +605,147 @@ class Backend:
         # `~/.config/autostart/gifmanager.desktop`。
         if "autostart" in changed:
             self.apply_autostart()
+        if "gpu_accel" in changed or "gpu_pref" in changed:
+            # The GPU request is a PLATFORM action, not a stored preference: the
+            # switch used to change nothing outside the JSON file. `explicit=True`
+            # so turning it OFF really clears the Windows entry.
+            # GPU 请求是"平台动作"而不是存储的偏好：该开关过去只改 JSON 文件里的值。
+            # `explicit=True` 使"关闭"真的清除 Windows 上的条目。
+            self.apply_gpu_preference(explicit=True)
 
         if persist:
             self.settings_store.write_many(
                 settings_model.to_mapping(new_settings))
         self.notify(CHANGE_SETTINGS, changed)
         return changed
+
+    def apply_gpu_preference(self, explicit=False):
+        # Ask the OS to run this program on the chosen GPU, or clear that request.
+        #
+        # `explicit` distinguishes "the user just changed the GPU settings" from
+        # "the application started". Startup only ever WRITES a preference it was
+        # asked for; it never clears one, because a user may have set the same
+        # per-application entry themselves in Windows Settings, and rewriting that
+        # on every launch would silently discard their choice. Clearing happens only
+        # when the switch is turned off in our own settings.
+        # 请求操作系统让本程序使用所选显卡，或清除该请求。
+        #
+        # `explicit` 区分"用户刚改了 GPU 设置"与"程序启动了"。启动时只会"写入"被要求的
+        # 偏好，绝不清除，因为用户可能自己在 Windows 设置里为同一应用设过该项，每次启动都
+        # 重写会静默丢弃他们的选择。只有在自己的设置里关闭开关时才清除。
+        from gifmanager import platform as platform_layer
+
+        try:
+            service = platform_layer.gpu_preference()
+        except Exception:
+            log.exception("gpu: cannot resolve the preference service")
+            return False
+        if not getattr(service, "available", False):
+            return False
+        try:
+            executable = service.current_executable()
+        except Exception:
+            log.exception("gpu: cannot resolve the process image")
+            return False
+        if not executable:
+            return False
+        if self.settings.gpu_accel:
+            preference = int(self.settings.gpu_pref or 0)
+        elif explicit:
+            preference = 0
+        else:
+            return False
+        try:
+            ok = bool(service.apply(executable, preference))
+        except Exception:
+            log.exception("gpu: applying the preference failed")
+            return False
+        log.info("gpu: preference %s for %s (%s)", preference, executable,
+                 "ok" if ok else "failed")
+        return ok
+
+    def gpu_adapters(self, include_process=False):
+        # Installed display adapters, plus (optionally) which ones THIS process has
+        # used. Returns {"installed": [...], "process": [...]}.
+        #
+        # The installed list is a registry read measured in microseconds and is cached
+        # after the first call. The process list is a PowerShell GPU performance
+        # counter query that can take SECONDS, so it only runs when the caller asks
+        # for it - and the front-end asks from a worker thread, never from a paint or
+        # a settings-row read.
+        # 已安装的显示适配器，外加（可选）本进程实际用过的那些。返回
+        # {"installed": [...], "process": [...]}。
+        #
+        # 已安装列表是微秒级的注册表读取，首次调用后缓存。进程列表是 PowerShell 的 GPU
+        # 性能计数器查询，可能要"数秒"，因此只在调用方要求时运行——而前端从工作线程请求它，
+        # 绝不在绘制或读取设置行时运行。
+        from gifmanager import platform as platform_layer
+
+        if include_process:
+            try:
+                service = platform_layer.gpu_preference()
+            except Exception:
+                log.exception("gpu: cannot resolve the preference service")
+                service = None
+            if service is not None and getattr(service, "available", False):
+                try:
+                    self._gpu_installed = list(service.list_adapters())
+                except Exception:
+                    log.exception("gpu: adapter enumeration failed")
+                try:
+                    self._gpu_process = list(service.process_adapters())
+                except Exception:
+                    log.exception("gpu: process adapter probe failed")
+                    self._gpu_process = []
+            self._gpu_probed = True
+            return {"installed": list(self._gpu_installed or []),
+                    "process": list(self._gpu_process)}
+        if self._gpu_installed is None:
+            self._gpu_installed = []
+            try:
+                service = platform_layer.gpu_preference()
+            except Exception:
+                log.exception("gpu: cannot resolve the preference service")
+                service = None
+            if service is not None and getattr(service, "available", False):
+                try:
+                    self._gpu_installed = list(service.list_adapters())
+                except Exception:
+                    log.exception("gpu: adapter enumeration failed")
+        return {"installed": list(self._gpu_installed),
+                "process": list(self._gpu_process)}
+
+    def gpu_probed(self):
+        # Whether the slow per-process probe has run at least once.
+        # 较慢的按进程探测是否至少跑过一次。
+        return bool(self._gpu_probed)
+
+    def gpu_preference_target(self):
+        # The executable Windows keys the preference on, and the stored value.
+        # Returns {"executable": str, "stored": int | None}.
+        # Windows 用作首选项键的可执行文件，以及已存储的值。返回
+        # {"executable": str, "stored": int | None}。
+        from gifmanager import platform as platform_layer
+
+        try:
+            service = platform_layer.gpu_preference()
+        except Exception:
+            log.exception("gpu: cannot resolve the preference service")
+            return {"executable": "", "stored": None}
+        if not getattr(service, "available", False):
+            return {"executable": "", "stored": None}
+        try:
+            executable = str(service.current_executable() or "")
+        except Exception:
+            log.exception("gpu: cannot resolve the process image")
+            executable = ""
+        stored = None
+        if executable:
+            try:
+                stored = service.get(executable)
+            except Exception:
+                log.exception("gpu: cannot read the stored preference")
+        return {"executable": executable, "stored": stored}
 
     def apply_autostart(self):
         # Create or remove the platform's autostart entry. Returns True when the platform agrees
@@ -247,13 +788,38 @@ class Backend:
         # source checkout that script lives in the project's own venv, which is usually not on
         # `PATH` (measured on Arch: `.venv/bin` is not), so a bare `gifmanager` in the entry would
         # fail at login with "command not found" and no visible error.
+        #
+        # Quoting is delegated to the platform backend's `command_for`. It used to be
+        # `shlex.quote(...)`, which is a POSIX-shell rule: on Windows a path containing a space
+        # became `'C:\Program Files\GIFManager\GIFManager.exe'` - single quotes that
+        # `CreateProcess` does not understand, so the Run-key entry was unable to start the
+        # application at all while `is_enabled()` still reported success. Each platform backend
+        # already owns the correct quoting (`WindowsAutostart.command_for` uses double quotes),
+        # so there is no reason to reinvent it here.
         # 自启条目应当运行的命令。
         #
         # 用"正在运行的解释器"构造，而不是解析出的 `gifmanager` 脚本：在源码检出里该脚本位于项目
         # 自己的 venv 中，而它通常不在 `PATH` 上（Arch 上实测 `.venv/bin` 不在），因此条目里写一个
         # 裸 `gifmanager` 会在登录时以"找不到命令"失败，且没有任何可见错误。
-        import shlex
+        #
+        # 引号规则委托给平台后端的 `command_for`。这里过去用 `shlex.quote(...)`，那是 POSIX shell
+        # 的规则：在 Windows 上含空格的路径会变成 `'C:\Program Files\GIFManager\GIFManager.exe'`
+        # ——`CreateProcess` 不认识的单引号，于是 Run 键条目根本无法启动程序，而
+        # `is_enabled()` 仍报告成功。各平台后端本就负责正确的引号规则
+        # （`WindowsAutostart.command_for` 用双引号），因此没有理由在此重新发明。
         import sys
+
+        from gifmanager import platform as platform_layer
+
+        service = platform_layer.autostart()
+        command_for = getattr(service, "command_for", None)
+        if callable(command_for):
+            return command_for(sys.executable, ("-m", "gifmanager"))
+        # No quoting helper (an unsupported platform): be conservative per OS.
+        # 没有引号辅助函数（不受支持的平台）：按操作系统保守处理。
+        if os.name == "nt":
+            return f'"{sys.executable}" -m gifmanager'
+        import shlex
 
         return f"{shlex.quote(sys.executable)} -m gifmanager"
 
@@ -345,6 +911,18 @@ class Backend:
         return self.store._all_group_id()
 
     def is_all_group(self, group_id):
+        # After close, answer without touching the database. Qt keeps delivering
+        # queued signals and re-evaluating bindings while the window is being torn
+        # down, and one of them asked this question after the connection was closed:
+        # `sqlite3.ProgrammingError: Cannot operate on a closed database` was printed
+        # from a timer callback on exit - harmless to the data, but a traceback in the
+        # log on every shutdown that used a search.
+        # 关闭之后不接触数据库地作答。窗口拆除期间 Qt 仍在投递排队信号并重估绑定，其中之一
+        # 在连接关闭后问了这个问题：退出时一个定时器回调打印了
+        # `sqlite3.ProgrammingError: Cannot operate on a closed database`——对数据无害，
+        # 但每次用过搜索的退出都会在日志里留下一条回溯。
+        if self._closed:
+            return group_id is None
         return group_id is None or group_id == self.store._all_group_id()
 
     # ---- sending a sticker to another application / 把贴纸发送到其他应用 ----------
@@ -431,6 +1009,12 @@ class Backend:
             return {"ok": False,
                     "reason": f"the input backend ({backend.name}) is unavailable"}
         try:
+            if backend.focused_control_is_password():
+                # Never type a sticker into a password box: the clipboard contents are
+                # not what the user is about to enter, and pasting them is a leak.
+                # 绝不把贴纸敲进密码框：剪贴板内容不是用户即将输入的东西，粘贴它就是泄露。
+                return {"ok": False, "skipped": "password",
+                        "reason": "the focused control is a password field"}
             delivered = backend.paste_to_foreground(delay_ms)
         except Exception as exc:
             log.exception("send: the input backend raised")
@@ -461,11 +1045,25 @@ class Backend:
     def view(self, group_id=None, keyword=""):
         # The rows a front-end should display for a group (or the All view) /
         # 前端应为某分组（或"全部"视图）显示的行
+        if self._closed:
+            # A reload queued before shutdown must not query a closed connection.
+            # 关闭前排队的重载不得查询已关闭的连接。
+            return []
         if self.is_all_group(group_id):
             return self.store.get_all_emojis(keyword=keyword)
         return self.store.get_emojis_by_group(group_id, keyword=keyword)
 
     # ---- lifecycle / 生命周期 -------------------------------------------
+
+    def is_closed(self):
+        # True once `close()` has run. A front-end can ask this before a queued
+        # refresh touches the store: Qt keeps delivering a debounced timer after the
+        # window is torn down, and that timer used to reach a closed connection
+        # (`sqlite3.ProgrammingError` in the log on every shutdown that used search).
+        # `close()` 运行后为 True。前端可以在排队中的刷新触碰存储层之前询问它：Qt 会在
+        # 窗口拆除之后继续投递防抖定时器，而那个定时器过去会碰到已关闭的连接（每次用过搜索
+        # 的退出都会在日志里留下 `sqlite3.ProgrammingError`）。
+        return bool(self._closed)
 
     def close(self):
         # Ordered teardown. The order matters and is documented here rather

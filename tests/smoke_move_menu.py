@@ -1,16 +1,30 @@
-"""Verify the card menu's move submenu actually gets its items.
+"""Verify the card menu's "move to group" entry actually has somewhere to move to.
 
-`Repeater` cannot fill a `Menu`: it reparents delegates instead of calling
-`insertItem`/`addItem`, so the submenu opened EMPTY. `Instantiator` plus
-`onObjectAdded`/`onObjectRemoved` is what creates real menu entries.
+# What this checks, and why it is not a submenu check any more
 
-This counts the items in every menu after opening the card menu, so the answer is a number
-rather than "it looks right".
+This file used to count the items of a `Menu` SUBMENU. That submenu no longer exists: it was fed
+by a
+`Repeater` (which cannot add entries to a `Menu` at all), then by an `Instantiator` (which can,
+but inserting
+into an already-open menu does not resize it, so the entries could exist invisibly), and the
+report for that
+version was "什么显示都没有，没有二级菜单也没有反应". The card menu now opens `MoveDialog`, whose `ListView`
+reads a plain array.
 
-`Repeater` 无法填充 `Menu`：它重设委托的父项而不是调用 `insertItem`/`addItem`，因此子菜单打开时
-是空的。`Instantiator` 加 `onObjectAdded`/`onObjectRemoved` 才是创建真实菜单条目的方式。
+So the thing worth asserting changed with the design, and the old assertions became stale - they
+kept failing
+against code that had deliberately moved on. This version asserts the three facts that make the
+entry usable:
 
-本脚本在打开卡片菜单后统计每个菜单的条目数，使答案是一个数字而不是"看起来对"。
+  * the bridge returns move targets for the sticker (an empty list greys the entry out);
+  * the current group is NOT among them (the store would refuse that move);
+  * the dialog shows exactly those targets once it is opened.
+
+`Repeater` 无法填充 `Menu`：它重设委托的父项而不调用 `insertItem`，因此子菜单打开时是空的。这段历史
+已被放弃——卡片菜单现在打开 `MoveDialog`，其 `ListView` 读取一个普通数组。值得断言的东西随设计一起
+改变了，旧断言留在了已被刻意放弃的代码上，因此一直失败。本版本断言让该条目可用的三件事：桥为贴纸返回
+了目标（空列表会让条目置灰）；当前分组"不在"目标里（存储层会拒绝这种移动）；对话框打开后恰好显示这些
+目标。
 """
 import os
 import sys
@@ -24,7 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def main():
     from PySide6.QtCore import QObject
-    from PySide6.QtWidgets import QApplication
+    from PIL import Image
 
     from gifmanager.backend import MemorySettingsStore, create_backend
     from gifmanager.frontend.qml import app as qml_app
@@ -34,12 +48,16 @@ def main():
     problems = []
     tmp = tempfile.mkdtemp(prefix="gifmanager-menu-")
     backend = create_backend(data_dir=tmp, settings_store=MemorySettingsStore(),
-                            log=False)
+                             log=False)
     try:
-        from PIL import Image
-
+        # Three groups so "targets" is a real set rather than a single edge case, and the
+        # sticker lives in
+        # the FIRST of them - so the current group must be excluded from its own target list.
+        # 三个分组，使"目标"是一个真正的集合而不是单一特例；贴纸住在第一个分组里，因此当前分组必须被
+        # 排除在它自己的目标列表之外。
         group_a = backend.store.create_group("A", "image")
         group_b = backend.store.create_group("B", "image")
+        group_c = backend.store.create_group("C", "image")
         path = os.path.join(tmp, "x.png")
         Image.new("RGB", (32, 32), (200, 60, 60)).save(path)
         backend.store.import_emoji(group_a, path, auto_convert=False)
@@ -65,38 +83,47 @@ def main():
         application.processEvents()
 
         targets = menu.property("moveTargets")
-        print("moveTargets       :", targets)
+        names = [target.get("name") for target in (targets or [])]
+        print("sticker group      :", group_a, "(A)")
+        print("other groups       :", group_b, "(B),", group_c, "(C)")
+        print("moveTargets        :", names)
+        print("move item enabled  :", bool(targets))
         print()
-        print("=== every QQuickMenu in the tree ===")
-        submenu_items = []
+
+        if not targets:
+            problems.append("moveTargets is empty, so the move entry is greyed out")
+        if "B" not in names:
+            problems.append(f"group B is missing from the targets: {names}")
+        if "A" in names:
+            problems.append("the sticker's own group is offered as a target, which the store "
+                            "would refuse")
+
+        # ---- the dialog itself ------------------------------------------------
+        # ---- 对话框本身 --------------------------------------------------------
+        dialog = None
         for child in root.findChildren(QObject):
-            if type(child).__name__ == "QQuickMenu":
-                texts = [grandchild.property("text")
-                         for grandchild in child.findChildren(QObject)
-                         if grandchild.property("text") is not None]
-                count = child.property("count")
-                print(f"  {child.objectName() or '<menu>'}: count={count} items={texts}")
-                # The submenu is whichever one is NOT the card menu.
-                # 子菜单就是"不是"卡片菜单的那一个。
-                if child is not menu:
-                    submenu_items = texts
+            if child.objectName() == "moveDialog":
+                dialog = child
+                break
+        if dialog is None:
+            problems.append("moveDialog not found, so the entry has nowhere to open")
+        else:
+            dialog.openFor(sticker_id)
+            application.processEvents()
+            dialog_targets = dialog.property("targets")
+            dialog_names = [target.get("name") for target in (dialog_targets or [])]
+            print("dialog targets     :", dialog_names)
+            print("dialog visible     :", dialog.property("visible"))
+            if dialog_names != names:
+                problems.append(
+                    f"the dialog lists {dialog_names!r} but the menu offered {names!r}")
+            if not dialog.property("visible"):
+                problems.append("the dialog did not open")
+            close = getattr(dialog, "close", None)
+            if callable(close):
+                close()
 
         print()
-        if len(targets) == 0:
-            problems.append("moveTargets is empty, so there is nowhere to move to")
-        # The submenu must contain one item per target. `findChildren` also sees the card
-        # menu's own items because a submenu is a child of its parent item, so the check is
-        # that at least the target names appear somewhere in the submenu's item list.
-        # 子菜单必须为每个目标包含一个条目。`findChildren` 也会看到卡片菜单自身的条目，因为子菜单
-        # 是其父条目的子项，因此检查的是目标名称至少出现在子菜单的条目列表中。
-        expected = [target["name"] for target in targets]
-        missing = [name for name in expected if name not in submenu_items]
-        if expected and missing:
-            problems.append(
-                f"the move submenu is missing item(s) {missing}; it has {submenu_items}")
-        if not expected and not problems:
-            print("(no move targets to check)")
-
         print("engine warnings   :", len(warnings))
         for warning in warnings:
             if "Unable" in warning or "ReferenceError" in warning:
@@ -114,8 +141,9 @@ def main():
             print("  " + problem)
         return 1
     print("MENU CHECK OK / 菜单检查通过")
-    print("  the move submenu really contains one item per target group")
-    print("  移动子菜单确实为每个目标分组包含一个条目")
+    print("  the move entry has targets, excludes the current group, and the dialog shows the "
+          "same list")
+    print("  移动条目有目标、排除当前分组，且对话框显示同一份列表")
     return 0
 
 
