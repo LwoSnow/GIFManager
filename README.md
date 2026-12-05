@@ -111,7 +111,6 @@ Releases are built by hand from `.github/workflows/build.yml` and attached to th
 | Any Linux | `GIFManager-<version>-linux-x86_64.AppImage` | `chmod +x`, then run |
 | Any Linux | `GIFManager-<version>-linux-x86_64.bin` | Self-extracting installer, `--help` for options |
 | Arch | `gifmanager-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U` |
-| Flatpak | `GIFManager-<version>-x86_64.flatpak` | `flatpak install ./GIFManager-*.flatpak` — *experimental, built only on request* |
 
 From source it is a venv, one requirements file and an entry point:
 
