@@ -34,10 +34,6 @@ tests/output/
 htmlcov/
 .pytest_cache/
 
-# Downloaded CI logs (not the application's per-user log directory) /
-# 下载到检出目录的 CI 日志（不是应用的按用户日志目录）
-/logs/
-
 # NOTA BENE: the DATA directory, the log directory and the settings file are
 # deliberately NOT listed here. They live in the per-user application data
 # directory (see `core.paths`), not in the tree, so a stray `data/` in a working
