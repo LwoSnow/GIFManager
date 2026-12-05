@@ -514,7 +514,6 @@ jobs:
       # 资产上传，这也是更新器从 `releases/latest/download/latest.json` 读取它的原因——一个
       # 无需向仓库提交、也无需 API 令牌的稳定 URL。
       - name: Write the update signing key
-        if: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
         env:
           # Passed through an environment variable, not interpolated into the
           # shell command: a PEM contains newlines, and `${{ secrets.X }}` inside
@@ -522,7 +521,17 @@ jobs:
           # 经环境变量传入，而不是插进 shell 命令：PEM 含换行，把 `${{ secrets.X }}`
           # 直接写进脚本很容易被换行破坏。
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: printf '%s' "$UPDATE_SIGNING_KEY" > signing_key.pem
+        # `secrets` is NOT available in a step-level `if` expression: GitHub
+        # rejects the whole workflow with "Unrecognized named-value: 'secrets'".
+        # Test the environment variable inside the shell instead; an absent secret
+        # leaves no key file, and the manifest step then produces an unsigned one.
+        # `secrets` 在步骤级 `if` 表达式中"不可用"：GitHub 会以
+        # "Unrecognized named-value: 'secrets'" 拒绝整个工作流。改为在 shell 里判断
+        # 环境变量；密钥缺失时不会写出密钥文件，清单步骤随后生成未签名清单。
+        run: |
+          if [ -n "${UPDATE_SIGNING_KEY:-}" ]; then
+            printf '%s' "$UPDATE_SIGNING_KEY" > signing_key.pem
+          fi
 
       - name: Check the signing key matches the bundled public key
         if: ${{ hashFiles('signing_key.pem') != '' }}
